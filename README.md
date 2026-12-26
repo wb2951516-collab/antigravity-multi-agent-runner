@@ -1,0 +1,70 @@
+# amr (Antigravity Multi-agent Runner)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+`amr` 是一个 **Antigravity 插件 + 轻量级 Node.js CLI**（唯一第三方依赖：`yaml`）。它由 Antigravity 编排，把编码任务外包给本机的低成本无头 CLI（ZCode/GLM、Kimi Code、DeepSeek Harness），在独立 `git worktree` 中隔离执行，通过确定性代码护栏检查越界、主仓完整性、实际模型路由与测试结果，输出约 30 行的低 token 报告供审核、返工、合并或丢弃。
+
+## 核心特性
+
+- **工作树物理隔离**：每个任务运行在 `<repo>.amr-wt/<id>`（分支 `amr/<id>`），`.amr/` 与声明的 CLI 副产物目录自动写入共享 `.git/info/exclude`。
+- **确定性代码护栏（不交给模型猜）**：
+  - `scope`：所有修改/新增/删除文件（含 `.env` 等未跟踪文件）必须落在任务书 `allowed_paths` 内；
+  - `main-repo`：主仓库 ref 变更必须能对应 `.git/amr/merge.log` 的合法合并链，主工作区改动列为 `WARN` 不误阻断；
+  - `model-route`：对声明 `zcode_model` 的 ZCode 档位，动态注入临时只读配置快照（不改用户原配置）并在执行后按 `traceId` 核对实际命中的 `providerId/modelId`，杜绝静默回退烧错额度池；
+  - `test` / `timeout`：硬超时强杀进程树（Windows 下 `taskkill /T /F`）。
+- **额度耗尽优雅暂停（退出码 `4`）**：识别 429 / 限流 / 5h 或周套餐耗尽，标为 `PAUSED_QUOTA`，完整保留 worktree 半成品且不消耗 `max_retries`，交由 Antigravity 询问用户是否切备用池原地接力或等待重置。
+- **两层低 Token 报告**：默认输出 ~30 行摘要；`--diff [path...]` 按需查看单文件 diff（默认排除 lockfile/构建产物、8KB UTF-8 安全截断）。
+- **并发防冲突与安全合并**：派发前精确检测 `allowed_paths` 重叠；合并时持 `merge.lock`（自动清理死 PID 锁），仅提交范围内文件，先在 worktree 合入最新主分支并重跑测试，再 squash 合并回主分支。
+
+## 安装与配置
+
+### 1. 安装依赖与全局 CLI
+```powershell
+npm install
+npm link
+```
+
+### 2. 配置 `~/.amr/executors.yaml`
+参考 [config/executors.example.yaml](config/executors.example.yaml) 创建 `~/.amr/executors.yaml`，将 `<YOUR_USER>`、`<ZCODE_INSTALL_DIR>`、`<YOUR_ZCODE_DATA_DIR>` 替换为你的本机实际路径（单个仓库可用根目录 `.amr.yaml` 覆盖同名档位）。
+
+### 3. 安装 Antigravity 插件（可选，Windows PowerShell 7）
+```powershell
+pwsh -NoProfile -File tools/install-plugin.ps1
+```
+或手动将 `plugin.json`、`assets/logo.svg`、`skills/amr/SKILL.md`、`README.md` 复制到 `~/.gemini/config/plugins/amr/`。
+
+### 4. 自检契约
+```powershell
+amr doctor
+```
+
+## 命令一览
+
+| 命令 | 作用 |
+|---|---|
+| `amr run --spec <path>` | 校验任务书 → 路径冲突预检 → 建 worktree → 执行 → 护栏检查 → 输出报告 |
+| `amr retry <id> --feedback <file> [--executor <name>]` | 同 worktree 返工；同执行端且有 session id 时自动续会话，换 `--executor` 强制开新会话 |
+| `amr report <id> [--diff [path...]] [--max-bytes <n>] [--json]` | 输出约 30 行摘要报告，或按文件输出带 8KB 截断与 lockfile 排除的 diff |
+| `amr merge <id> [--force]` | 仅提交 `allowed_paths` 内改动 → 在 worktree 合入最新基线分支并重跑测试 → squash 合并到主分支并记入 `merge.log` → 清理 worktree 与分支 |
+| `amr discard <id> --yes` | 先将含新文件的完整改动导出到 `discarded.patch`，再删除 worktree 与分支 |
+| `amr status [--json]` | 列出当前仓库所有任务及其生命周期与状态 |
+| `amr doctor [--json]` | 列出全部档位并对每个 CLI 的 `--help` 与账号凭证做契约检查 |
+
+## 退出码约定
+
+- `0`：成功（`PASS` 或 `UNVERIFIED`）
+- `2`：校验或前置检查失败（未启动执行端）
+- `3`：护栏不通过（越界、测试失败、主仓未授权 ref 变更、静默模型回退、执行端非零退出等）
+- `4`：额度耗尽或触发限流（`PAUSED_QUOTA`，保留 worktree 半成品且不扣重试次数）
+- `124`：超时（已用 `taskkill /T /F` 结束整个进程树）
+- `1`：其他错误
+
+## 测试
+
+```powershell
+npm test
+```
+
+## License
+
+[MIT](LICENSE) © 2026 wb2951516-collab

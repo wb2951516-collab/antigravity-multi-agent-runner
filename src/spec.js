@@ -1,0 +1,173 @@
+import YAML from 'yaml';
+import { AmrError, EXIT_VALIDATION } from './errors.js';
+import { isOverbroadPattern, isUnsafePattern, normalizePath } from './glob.js';
+
+const KNOWN_FIELDS = new Set(['id', 'executor', 'allowed_paths', 'test', 'timeout_sec']);
+const ID_REGEX = /^[a-z0-9._-]+$/;
+
+function failValidation(field, reason, fix) {
+  throw new AmrError(
+    `任务书校验失败 [字段: ${field}]: ${reason}。请修改：${fix}`,
+    EXIT_VALIDATION,
+    { field }
+  );
+}
+
+export function extractFrontmatter(markdown) {
+  if (typeof markdown !== 'string') {
+    failValidation('frontmatter', '任务书内容不是有效文本', '请提供 UTF-8 Markdown 文件');
+  }
+  const normalized = markdown.replace(/^\uFEFF/, '');
+  const match = normalized.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/);
+  if (!match) {
+    failValidation(
+      'frontmatter',
+      '缺少合法的 YAML frontmatter（必须以 --- 开头并以 --- 结束）',
+      '在文件顶部添加 YAML frontmatter 区块，包含 id、executor、allowed_paths'
+    );
+  }
+  let data;
+  try {
+    data = YAML.parse(match[1]);
+  } catch (err) {
+    failValidation('frontmatter', `YAML 解析失败: ${err.message}`, '修复 YAML 语法错误');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    failValidation('frontmatter', 'YAML frontmatter 必须为键值对象', '使用 YAML mapping 格式定义字段');
+  }
+  return { data, body: match[2] };
+}
+
+export function parseAndValidateSpec(markdown, availableExecutors) {
+  const { data, body } = extractFrontmatter(markdown);
+
+  // 严格拒绝不认识的顶层字段
+  for (const key of Object.keys(data)) {
+    if (!KNOWN_FIELDS.has(key)) {
+      failValidation(
+        key,
+        `不认识的字段 "${key}"（允许的字段：${[...KNOWN_FIELDS].join(', ')}）`,
+        `删除 "${key}" 字段，或将非结构化说明写入正文`
+      );
+    }
+  }
+
+  // id
+  if (typeof data.id !== 'string' || !ID_REGEX.test(data.id)) {
+    failValidation(
+      'id',
+      `任务 id 必填且必须匹配 ^[a-z0-9._-]+$（当前值: ${JSON.stringify(data.id)}）`,
+      '使用小写字母、数字、点、下划线或连字符，例如 id: login-api'
+    );
+  }
+
+  // executor
+  if (typeof data.executor !== 'string' || !data.executor.trim()) {
+    failValidation('executor', 'executor 必填且必须为非空字符串', '指定一个已定义的执行端档位名');
+  }
+  const executor = data.executor.trim();
+  if (availableExecutors && !availableExecutors.has(executor)) {
+    const list = [...availableExecutors].sort().join(', ') || '(无已定义档位)';
+    failValidation(
+      'executor',
+      `未定义的执行端档位 "${executor}"（可用档位：${list}）`,
+      '改为 executors.yaml 或 .amr.yaml 中已定义的档位名'
+    );
+  }
+
+  // allowed_paths
+  if (!Array.isArray(data.allowed_paths) || data.allowed_paths.length === 0) {
+    failValidation(
+      'allowed_paths',
+      'allowed_paths 必填且必须为非空路径数组',
+      '列出允许修改的相对路径或 glob，例如 ["src/auth/**", "tests/auth/**"]'
+    );
+  }
+  const normalizedPaths = [];
+  for (const raw of data.allowed_paths) {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      failValidation('allowed_paths', 'allowed_paths 中存在空项或非字符串项', '每项都必须是非空字符串路径');
+    }
+    if (isUnsafePattern(raw)) {
+      failValidation(
+        'allowed_paths',
+        `路径 "${raw}" 非法（禁止绝对路径或 ".." 上级目录穿越）`,
+        '改为仓库内相对路径，例如 src/auth/**'
+      );
+    }
+    if (isOverbroadPattern(raw)) {
+      failValidation(
+        'allowed_paths',
+        `路径 "${raw}" 过于宽泛（不允许 "**"、"*"、"/" 等全通配）`,
+        '收窄到具体目录或文件范围，例如 src/auth/**'
+      );
+    }
+    normalizedPaths.push(normalizePath(raw));
+  }
+
+  // test（可选：非空字符串 或 { none: "<非空理由>" }）
+  let testSpec = { command: null, exemptReason: null };
+  if (data.test !== undefined && data.test !== null) {
+    if (typeof data.test === 'string') {
+      if (!data.test.trim()) {
+        failValidation(
+          'test',
+          'test 不能为空白字符串',
+          '填写可执行测试命令，或使用 test: { none: "<豁免理由>" }'
+        );
+      }
+      testSpec = { command: data.test.trim(), exemptReason: null };
+    } else if (typeof data.test === 'object' && !Array.isArray(data.test)) {
+      const keys = Object.keys(data.test);
+      if (keys.length !== 1 || keys[0] !== 'none') {
+        failValidation(
+          'test',
+          `test 对象格式只允许唯一键 "none"（当前键：${keys.join(', ') || '(空)'}）`,
+          '改写为 test: { none: "<说明为何无需测试>" } 或直接写测试命令字符串'
+        );
+      }
+      if (typeof data.test.none !== 'string' || !data.test.none.trim()) {
+        failValidation(
+          'test',
+          'test.none 豁免理由必须为非空字符串',
+          '在 test.none 中写明豁免测试的具体原因'
+        );
+      }
+      testSpec = { command: null, exemptReason: data.test.none.trim() };
+    } else {
+      failValidation(
+        'test',
+        'test 必须是命令字符串或 { none: "<理由>" } 对象',
+        '例如 test: "npm test -- auth" 或 test: { none: "纯文档变更" }'
+      );
+    }
+  }
+
+  // timeout_sec（可选，默认 1800）
+  let timeoutSec = 1800;
+  if (data.timeout_sec !== undefined && data.timeout_sec !== null) {
+    if (typeof data.timeout_sec !== 'number' || !Number.isInteger(data.timeout_sec) || data.timeout_sec <= 0) {
+      failValidation(
+        'timeout_sec',
+        `timeout_sec 必须是正整数（当前值: ${JSON.stringify(data.timeout_sec)}）`,
+        '设置为正整数秒数（如 600 或 1800）或省略以使用默认值 1800'
+      );
+    }
+    timeoutSec = data.timeout_sec;
+  }
+
+  // 正文不能为空
+  if (!body || !body.trim()) {
+    failValidation('body', '任务书正文不能为空', '在 frontmatter 下方补充目标、约束与验收标准');
+  }
+
+  return {
+    id: data.id,
+    executor,
+    allowed_paths: normalizedPaths,
+    test: testSpec,
+    timeout_sec: timeoutSec,
+    body: body.trim(),
+    raw: markdown,
+  };
+}

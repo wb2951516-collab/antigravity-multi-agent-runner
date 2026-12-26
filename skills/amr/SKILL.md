@@ -1,0 +1,105 @@
+---
+name: amr
+description: Use when delegating coding tasks to local headless CLI executors (ZCode/GLM, Kimi Code, DeepSeek Harness) in isolated git worktrees, reviewing low-token guardrail reports, retrying with feedback, or merging/discarding delegated work via the amr CLI.
+---
+
+# AMR (Antigravity Multi-Agent Runner)
+
+## Overview
+
+Delegate well-scoped implementation tasks to local low-cost headless CLIs (`zcode`/`glm`, `kimi`, `kimi-think`, `dsh`) inside isolated git worktrees. Code enforces every guardrail (`scope`, `main-repo`, `test`, `timeout`); Antigravity reads only concise low-token reports to decide whether to merge, retry, or ask the user to discard.
+
+**Core principle:** Deterministic checks belong in `amr` code; Antigravity focuses on task decomposition, spec quality, targeted review, and user-approved decisions.
+
+## Command Quick Reference
+
+All `amr` subcommands MUST run outside restricted sandboxes (worktrees live at `<repo>.amr-wt/<id>` and executors live outside the repo).
+
+| Command | Purpose |
+|---|---|
+| `amr doctor` | List configured executors and verify CLI `--help` contracts |
+| `amr run --spec <path>` | Validate spec, check overlap, create worktree, run executor, evaluate guardrails |
+| `amr retry <id> --feedback <file> [--executor <name>]` | Rework in the same worktree (resumes session if same executor & session id parsed; forces new session when switching `--executor`) |
+| `amr report <id> [--diff [path...]] [--json]` | Layer 1 (~30-line summary) or Layer 2 (per-file diff, 8KB default cap, excludes lockfiles/build artifacts) |
+| `amr merge <id> [--force]` | Stage only `allowed_paths`, merge latest base branch in worktree, re-run tests, squash-merge to main, log to `merge.log`, clean worktree/branch |
+| `amr discard <id> --yes` | Export full backup patch (`discarded.patch`) then delete worktree and branch |
+| `amr status [--json]` | Show all tasks, lifecycle (`RUNNING`/`ACTIVE`/`MERGED`/`DISCARDED`), and guardrail status |
+
+**Exit codes:** `0` success (`PASS`/`UNVERIFIED`) | `2` validation/preflight error (executor not started) | `3` guardrail `FAIL` | `4` quota exhausted / rate limited (`PAUSED_QUOTA`, worktree preserved, does not consume retries) | `124` timeout | `1` other error.
+
+## Standard Orchestration Workflow
+
+### 1. Preflight & Model/Pool Routing
+- When starting in a repo or after CLI updates, run `amr doctor` to verify executors, flags, and ZCode standalone account credentials.
+- Never modify any executor's own config files (`~/.zcode`, `~/.kimi-code`, `$DSH_HOME`). Switch models and quota pools exclusively by picking an executor profile (`glm`, `glm-flash`, `glm-53`, `kimi`, `kimi-think`, `zcode-ds-pro`, `dsh`) defined in `~/.amr/executors.yaml` or repo `.amr.yaml`.
+- For ZCode profiles declaring `zcode_model`, `amr` injects a temporary read-only `provider_config` snapshot per run and audits the actual routed `providerId/modelId` from ZCode logs (`model-route` guardrail) to prevent silent fallback to a paid API pool.
+
+### 2. Write a Valid Task Spec
+Create a Markdown file with strict YAML frontmatter (unknown fields fail with exit code `2`):
+
+```markdown
+---
+id: login-api
+executor: kimi
+allowed_paths:
+  - src/auth/**
+  - tests/auth/**
+test: npm test -- auth
+timeout_sec: 1800
+---
+## 目标
+实现 `login(user)` 并补充单元测试。
+
+## 约束
+- 仅修改 `allowed_paths` 内文件，不要执行 `git commit`。
+
+## 验收标准
+- `npm test -- auth` 全部通过。
+```
+
+- `id`: `^[a-z0-9._-]+$`, unique across existing `.git/amr/tasks/`.
+- `allowed_paths`: non-empty, narrow relative globs. Never use `**`, `*`, `/`, or `..`.
+- `test`: executable test command string, or `{ none: "<explicit justification>" }`. Without an executable test, the highest possible status is `UNVERIFIED`.
+- For parallel tasks, ensure `allowed_paths` are disjoint; overlapping paths are rejected with exit code `2`.
+
+### 3. Dispatch in Background (No Polling)
+- Start `amr run --spec <path>` (or `amr retry <id> --feedback <file>`) as a background command via `run_command` (short `WaitMsBeforeAsync`, generous `NotificationTimeoutSeconds`), then wait for the completion notification.
+- **Do NOT poll** `amr status` or run `sleep` loops while waiting.
+
+### 4. Two-Layer Low-Token Review
+1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS`, `OUT-OF-SCOPE`, `CHANGED`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`).
+2. Inspect Layer 2 only for files that warrant code review: `amr report <id> --diff src/auth/login.js`.
+3. Do NOT dump `.git/amr/tasks/<id>/raw.log` into context unless the summary cannot explain a crash.
+
+### 5. Act on the Verdict (Hard Rules)
+- **`PASS` (and spot-check clean):**
+  - If `main-repo=WARN` appears (main workspace files changed while running), tell the user what changed and confirm the main working tree is clean before running `amr merge <id>`.
+  - Run `amr merge <id>`. It re-merges the latest base branch in the worktree and re-runs tests before touching the base branch.
+- **`PAUSED_QUOTA` (exit code `4` — 5h/weekly quota exhausted or rate-limited):**
+  - **Stop dispatching** additional queued tasks to the same exhausted pool immediately.
+  - Read `amr report <id>` to inspect which pool hit the limit, what partial files are already safely preserved in the worktree (`CHANGED:`), and any `reset_hint`.
+  - **Do NOT silently switch to a paid API pool (e.g., DeepSeek) without user consent** unless the user explicitly configured `on_quota_fallback` in `executors.yaml` or pre-approved automatic fallback for this session.
+  - Report the preserved partial progress to the user and present three clear options:
+    1. **Switch pool in-place (zero lost work):** `amr retry <id> --feedback <continue-note> --executor kimi` (or `kimi-think`) to finish remaining items on top of the existing worktree.
+    2. **Wait for 5h/weekly reset:** leave the worktree and `session_id` untouched and resume later via `amr retry <id> --feedback <continue-note>`.
+    3. **Desktop handoff (e.g., ZCode Start Plan pool):** user opens `<repo>.amr-wt/<id>` in ZCode Desktop to finish, then returns to Antigravity for `amr report <id>` and `amr merge <id>`.
+  - Note: `PAUSED_QUOTA` attempts do **not** consume `max_retries`.
+- **`FAIL` or review issues:**
+  - Write a concise, actionable feedback markdown file and run `amr retry <id> --feedback <file>` (optionally `--executor <name>` to escalate to a stronger model; switching executors always starts a fresh session).
+  - **Retry limit (default 3 retries):** When retries are exhausted (`exit 2`), STOP immediately and ask the user how to proceed. Never bypass the limit by creating a duplicate task id or raising `max_retries` silently.
+- **`UNVERIFIED` or `--force` merge:**
+  - Never run `amr merge <id> --force` without first reporting the unverified/failed checks to the user and receiving explicit approval.
+- **Discarding a task:**
+  - **MANDATORY USER CONSENT:** Never run `amr discard <id> --yes` on your own. Always summarize the state and ask the user for explicit approval first (even though `discard` writes `discarded.patch`).
+
+## Common Mistakes & Red Flags
+
+| Rationalization / Mistake | Why It Violates the Contract |
+|---|---|
+| "Let me use `allowed_paths: ['**']` to avoid scope errors" | Defeats isolation; `amr` rejects overbroad globs with exit `2`. Always scope to exact directories/files. |
+| "Let me poll `amr status` every 10s to see if it finished" | Wastes tokens and turns. Background `run_command` wakes you automatically upon completion. |
+| "This attempt failed badly, I'll just `amr discard <id> --yes` and restart" | Destructive action without user consent. Always ask the user before running `amr discard`. |
+| "Retries hit 3, let me run a new task `id-v2` to keep trying" | Hides an unresolvable loop from the user. Stop and escalate to the user at retry limit. |
+| "Tests failed on a minor thing, let me pass `--force` to merge anyway" | Bypasses deterministic guardrails. Never use `--force` without explicit user permission. |
+| "Let me read the entire `raw.log` to check what the executor did" | Blows up context tokens. Use `amr report <id>` then targeted `amr report <id> --diff <path>`. |
+| "BigModel hit 5h limit (exit 4), let me silently switch to `kimi` / DeepSeek so the task finishes" | Spends paid API credits without consent. Stop, report preserved worktree progress, and ask the user (unless `on_quota_fallback` was explicitly enabled). |

@@ -1,0 +1,26 @@
+{
+  "sessionId": "sess_20c179c4-d7b5-4c74-9e82-d31405e89353",
+  "traceId": "2dedbf88-422a-4121-85eb-930efd2388b3",
+  "turnId": "turn_048c1aa2-09cd-4ddb-adfb-e3e49bda3b4c",
+  "response": "完成，仅改动这两个文件，均未提交：\n\n- `calc.js`：导出 `add(a, b)`，返回 `a + b`。\n- `calc.test.js`：用 `node:assert` 校验 `add` 的几组用例。\n\n已验证：`node calc.test.js` 输出 `All tests passed`。",
+  "usage": {
+    "source": "provider",
+    "modelRequestCount": 6,
+    "inputTokens": 410079,
+    "outputTokens": 848,
+    "totalTokens": 410927,
+    "cacheReadTokens": 341376,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 0,
+    "webFetchRequests": 0,
+    "webSearchRequests": 0
+  },
+  "eventCount": 394,
+  "projection": {
+    "status": "idle",
+    "turnCount": 1,
+    "totalTokenCount": 410927,
+    "contextUsed": 68873,
+    "contextWindow": 200000
+  }
+}

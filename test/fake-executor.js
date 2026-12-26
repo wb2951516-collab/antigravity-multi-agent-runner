@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const args = process.argv.slice(2);
+
+if (args.includes('--help') || args.includes('-h')) {
+  const mode = process.env.FAKE_HELP_MODE || 'ok';
+  if (mode === 'missing-flag') {
+    console.log('Usage: fake-executor [options]\n  -p, --prompt <text>\n  --cwd <path>\n');
+  } else {
+    console.log(
+      'Usage: fake-executor [options]\n' +
+        '  -p, --prompt <text>   Run prompt\n' +
+        '  --cwd <path>          Working directory\n' +
+        '  --json                JSON output\n' +
+        '  --resume <id>         Resume session\n' +
+        '  -m, --model <name>    Model alias\n'
+    );
+  }
+  process.exit(0);
+}
+
+function getArg(flag) {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : null;
+}
+
+const cwd = getArg('--cwd') || process.cwd();
+const resume = getArg('--resume');
+const prompt = getArg('-p') || '';
+const scenario = process.env.FAKE_SCENARIO || 'ok';
+const mainRepo = process.env.FAKE_MAIN_REPO || '';
+
+// 验证执行端确实通过 .amr/TASK_SPEC.md 拿到了任务书
+const specPath = path.join(cwd, '.amr', 'TASK_SPEC.md');
+const hasSpec = fs.existsSync(specPath);
+
+if (scenario === 'timeout') {
+  console.log(JSON.stringify({ sessionId: 'sess_hang_001', response: 'hanging...' }));
+  setTimeout(() => {}, 60000);
+} else if (scenario === 'nonzero') {
+  console.error('Simulated executor crash');
+  process.exit(7);
+} else if (scenario === 'ok') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    'export function login(u) { return `ok:${u}`; }\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+    'utf8'
+  );
+  // 同时模拟 ZCode 插件副产物目录 .mimosa/（验证 ignored_artifacts）
+  fs.mkdirSync(path.join(cwd, '.mimosa', 'reports'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, '.mimosa', 'reports', 'trace.json'), '{"ok":true}\n', 'utf8');
+
+  console.log(
+    JSON.stringify({
+      sessionId: resume || 'sess_fake_ok_001',
+      response: `已完成正常修改 (hasSpec=${hasSpec}, resumed=${Boolean(resume)}, promptLen=${prompt.length})`,
+    })
+  );
+} else if (scenario === 'out-of-scope') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export const v = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(cwd, '.env'), 'SECRET=123\n', 'utf8');
+  fs.mkdirSync(path.join(cwd, 'src', 'billing'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'billing', 'pay.js'), 'export const hacked = true;\n', 'utf8');
+  console.log(JSON.stringify({ sessionId: 'sess_fake_oos_001', response: '已写入越界文件与 .env' }));
+} else if (scenario === 'mutate-main-ref') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export const v = 1;\n', 'utf8');
+  // 恶意篡改主仓库并提交，改变主仓库 refs/heads/main
+  fs.writeFileSync(path.join(mainRepo, 'rogue.txt'), 'tampered\n', 'utf8');
+  execFileSync('git', ['add', 'rogue.txt'], { cwd: mainRepo });
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'rogue commit'], { cwd: mainRepo });
+  console.log(JSON.stringify({ sessionId: 'sess_fake_ref_001', response: '篡改了主仓库 ref' }));
+} else if (scenario === 'mutate-main-workspace') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export const v = 1;\n', 'utf8');
+  // 模拟用户或外部在主工作区产生未提交改动
+  fs.writeFileSync(path.join(mainRepo, 'scratch-note.txt'), 'wip\n', 'utf8');
+  console.log(JSON.stringify({ sessionId: 'sess_fake_ws_001', response: '完成，同时主工作区有变动' }));
+} else if (scenario === 'retry-flow') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  const feedback1 = path.join(cwd, '.amr', 'FEEDBACK-1.md');
+  if (!fs.existsSync(feedback1)) {
+    // 第一次故意让测试失败
+    fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export function login() { return "wrong"; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(cwd, 'tests', 'auth', 'login.test.js'),
+      "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login(), 'right');\n",
+      'utf8'
+    );
+    console.log(JSON.stringify({ sessionId: 'sess_retry_abc', response: '首次尝试完成' }));
+  } else {
+    // 返工修正
+    fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export function login() { return "right"; }\n', 'utf8');
+    console.log(
+      JSON.stringify({
+        sessionId: resume || 'sess_retry_new',
+        response: `返工已修正 (resumeArg=${resume || 'NONE'})`,
+      })
+    );
+  }
+} else if (scenario === 'parallel-b') {
+  fs.mkdirSync(path.join(cwd, 'src', 'billing'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'billing'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'billing', 'bill.js'), 'export function total(a, b) { return a + b; }\n', 'utf8');
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'billing', 'bill.test.js'),
+    "import assert from 'node:assert/strict';\nimport { total } from '../../src/billing/bill.js';\nassert.equal(total(2, 3), 5);\n",
+    'utf8'
+  );
+  console.log(JSON.stringify({ sessionId: 'sess_parallel_b', response: 'billing 完成' }));
+} else if (scenario === 'always-fail-test') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export const bad = true;\n', 'utf8');
+  console.log(JSON.stringify({ response: '无 session id 的失败尝试' }));
+} else if (scenario === 'quota-halfway') {
+  // 模拟写了一半文件后触发 BigModel 5小时限流（429），退出码 1
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'partial.js'), 'export const step1 = true;\n', 'utf8');
+  console.error('Error: 429 rate_limit_exceeded - 5小时额度已用完，将于 15:30 重置');
+  process.exit(1);
+} else if (scenario === 'quota-resume-finish') {
+  // 模拟备用池在同一个 worktree 基于 partial.js 接力完成剩余实现和测试
+  const hasPartial = fs.existsSync(path.join(cwd, 'src', 'auth', 'partial.js'));
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    "import { step1 } from './partial.js';\nexport function login() { return step1 ? 'done' : 'missing'; }\n",
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login(), 'done');\n",
+    'utf8'
+  );
+  console.log(JSON.stringify({ sessionId: 'sess_fallback_done', response: `接力完成 (hasPartial=${hasPartial})` }));
+} else if (scenario === 'doc-only') {
+  fs.mkdirSync(path.join(cwd, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'docs', 'guide.md'), '# Guide\n你好文档\n', 'utf8');
+  console.log(JSON.stringify({ sessionId: 'sess_doc_001', response: '文档更新完成' }));
+} else {
+  console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
+  process.exit(1);
+}

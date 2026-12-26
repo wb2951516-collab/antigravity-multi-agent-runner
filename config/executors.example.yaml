@@ -1,0 +1,69 @@
+# ~/.amr/executors.yaml 示例（仓库内 .amr.yaml 可覆盖同名档位）
+# 请将下列 <...> 占位符替换为你本机的实际路径
+max_retries: 3
+
+clis:
+  zcode:
+    cmd: [node, '<ZCODE_INSTALL_DIR>\resources\glm\zcode.cjs']
+    prompt_args: [-p, '{prompt}', --cwd, '{cwd}', --json, --mode, yolo]
+    resume_args: [--resume, '{session}']
+    session_regex: 'sess_[A-Za-z0-9_-]+'
+    output_format: zcode-json
+    extra_args: [--disallowed-tools, 'AskUserQuestion,WebFetch,WebSearch']
+    env:
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '<ZCODE_INSTALL_DIR>\resources\config\provider\zcode-builtin.json'
+      ZCODE_DATA_BASE_DIR: '<YOUR_ZCODE_DATA_DIR>'
+      # 独立于桌面端的无头 CLI 凭证与密钥路径（可选，避免与桌面端 OS Keyring 冲突）
+      ZCODE_CREDENTIALS_FILE: 'C:\Users\<YOUR_USER>\.amr\zcode-credentials.json'
+      ZCODE_CREDENTIAL_SECRET_FILE: 'C:\Users\<YOUR_USER>\.amr\zcode-credential.secret'
+      # Fail Fast：遇到 5h/周额度耗尽或 429 限流时约 15 秒快速失败退出，不傻等默认 11 次退避
+      ZCODE_MODEL_RETRY_MAX_RETRIES: '2'
+      ZCODE_MODEL_RETRY_MAX_DELAY_MS: '10000'
+    ignored_artifacts: ['.mimosa/']
+    help_args: [--help]
+    contract_flags: [-p, --cwd, --json, --mode, --resume]
+
+  kimi:
+    cmd: ['C:\Users\<YOUR_USER>\.kimi-code\bin\kimi.exe']
+    prompt_args: [-p, '{prompt}', --output-format, stream-json]
+    resume_args: [-S, '{session}']
+    session_regex: 'session_[0-9a-fA-F-]{8,}'
+    output_format: kimi-stream-json
+    help_args: [--help]
+    contract_flags: [-p, --output-format, -S, -m]
+
+  dsh:
+    cmd: ['C:\Users\<YOUR_USER>\AppData\Roaming\npm\dsh.ps1']
+    prompt_args: [--profile, headless, '{prompt}']
+    supports_resume: false
+    output_format: plain-text
+    help_args: [--profile, headless, --help]
+    contract_flags: [--help]
+
+executors:
+  # --- 池 1：BigModel GLM Coding Plan 套餐池（在 ZCode 中添加 BigModel Coding Plan 供应商，providerId: bigmodel-api）---
+  glm:
+    cli: zcode
+    zcode_model: { providerId: 'bigmodel-api', modelId: 'GLM-5.4', reasoningLevel: 'max' }
+    # 若夜间无人值守希望自动切备用池，可显式取消注释下一行（默认关闭，需经用户确认才切付费池）
+    # on_quota_fallback: kimi
+  glm-flash:
+    cli: zcode
+    zcode_model: { providerId: 'bigmodel-api', modelId: 'GLM-5.3-Flash', reasoningLevel: 'high' }
+  glm-53:
+    cli: zcode
+    zcode_model: { providerId: 'bigmodel-api', modelId: 'GLM-5.3', reasoningLevel: 'max' }
+
+  # --- 池 2：DeepSeek / Kimi 档位 ---
+  kimi:        { cli: kimi }
+  kimi-think:  { cli: kimi, args: [-m, 'deepseek/deepseek-v4-pro'] }
+  kimi-coding: { cli: kimi, args: [-m, 'kimi-code/kimi-for-coding'] }
+  zcode-ds-flash:
+    cli: zcode
+    zcode_model: { providerId: 'deepseek', modelId: 'deepseek-flash', reasoningLevel: 'off' }
+  zcode-ds-pro:
+    cli: zcode
+    zcode_model: { providerId: 'deepseek', modelId: 'deepseek-v4-pro', reasoningLevel: 'high' }
+
+  # --- 池 3：DeepSeek Harness 无头单次 ---
+  dsh:         { cli: dsh }

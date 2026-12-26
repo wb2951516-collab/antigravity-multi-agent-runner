@@ -1,0 +1,185 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export function resolveBasePersonalConfigPath(env = {}) {
+  if (env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) {
+    return env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+  }
+  const baseDir = env.ZCODE_DATA_BASE_DIR || process.env.ZCODE_DATA_BASE_DIR || os.homedir();
+  return path.join(baseDir, '.zcode', 'v2', 'provider_config.json');
+}
+
+export function resolveZCodeCredentialsPath(env = {}) {
+  if (env.ZCODE_CREDENTIALS_FILE) {
+    return env.ZCODE_CREDENTIALS_FILE;
+  }
+  const baseDir = env.ZCODE_DATA_BASE_DIR || process.env.ZCODE_DATA_BASE_DIR || os.homedir();
+  return path.join(baseDir, '.zcode', 'v2', 'credentials.json');
+}
+
+export function prepareZCodeModelOverride({ zcodeModel, basePersonalConfigPath, tempDir = os.tmpdir() }) {
+  if (!zcodeModel || !zcodeModel.providerId || !zcodeModel.modelId) {
+    return { overridePath: null, cleanup: () => {} };
+  }
+
+  let baseObj;
+  if (basePersonalConfigPath && fs.existsSync(basePersonalConfigPath)) {
+    baseObj = JSON.parse(fs.readFileSync(basePersonalConfigPath, 'utf8'));
+  } else {
+    baseObj = {
+      schemaVersion: 1,
+      config: {
+        providerOrder: [],
+        providerConfigRules: { providerRules: [] },
+        modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
+      },
+    };
+  }
+
+  const clone = structuredClone(baseObj);
+  if (!clone.config || typeof clone.config !== 'object') {
+    clone.config = {};
+  }
+
+  const selection = {
+    providerId: String(zcodeModel.providerId).trim(),
+    modelId: String(zcodeModel.modelId).trim(),
+  };
+  if (zcodeModel.reasoningLevel) {
+    selection.options = { reasoningLevel: String(zcodeModel.reasoningLevel).trim() };
+  }
+  clone.config.defaultModelSelection = selection;
+
+  const rand = crypto.randomBytes(6).toString('hex');
+  const overridePath = path.join(tempDir, `amr-zcode-provider-${process.pid}-${rand}.json`);
+  fs.writeFileSync(overridePath, `${JSON.stringify(clone, null, 2)}\n`, 'utf8');
+
+  const cleanup = () => {
+    try {
+      if (fs.existsSync(overridePath)) fs.unlinkSync(overridePath);
+    } catch {}
+  };
+
+  return { overridePath, cleanup };
+}
+
+function getCandidateLogFiles(logDir) {
+  const now = new Date();
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const dates = new Set([
+    now.toISOString().slice(0, 10),
+    yesterday.toISOString().slice(0, 10),
+    `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`,
+  ]);
+  const files = [];
+  for (const d of dates) {
+    const f = path.join(logDir, `zcode-${d}.jsonl`);
+    if (fs.existsSync(f)) files.push(f);
+  }
+  return files;
+}
+
+export function inspectZCodeActualRoute({
+  traceId = null,
+  sessionId = null,
+  logDir = path.join(os.homedir(), '.zcode', 'cli', 'log'),
+} = {}) {
+  if (!traceId && !sessionId) {
+    return { providerId: null, modelId: null, errorText: '' };
+  }
+  if (!logDir || !fs.existsSync(logDir)) {
+    return { providerId: null, modelId: null, errorText: '' };
+  }
+
+  let providerId = null;
+  let modelId = null;
+  const errorMessages = [];
+
+  for (const file of getCandidateLogFiles(logDir)) {
+    let raw;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line) continue;
+      if (traceId && !line.includes(traceId)) continue;
+      if (!traceId && sessionId && !line.includes(sessionId)) continue;
+
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      const ctx = obj.context || {};
+      if (ctx.providerId && ctx.modelId) {
+        providerId = String(ctx.providerId);
+        modelId = String(ctx.modelId);
+      } else if (!providerId && typeof ctx.model === 'string' && ctx.model.includes('/')) {
+        const slash = ctx.model.indexOf('/');
+        providerId = ctx.model.slice(0, slash);
+        modelId = ctx.model.slice(slash + 1);
+      }
+
+      if (
+        obj.level === 'error' ||
+        /rate_limit|quota|429|failed/i.test(String(obj.event || '')) ||
+        /rate_limit|quota|429/i.test(String(ctx.code || ''))
+      ) {
+        const parts = [obj.message, ctx.code, ctx.error, ctx.reason].filter(Boolean).map(String);
+        if (parts.length > 0) errorMessages.push(parts.join(' | '));
+      }
+    }
+  }
+
+  return {
+    providerId,
+    modelId,
+    errorText: errorMessages.join('\n'),
+  };
+}
+
+export function checkZCodeAccountCredentialReady({ providerId, env = {} }) {
+  if (!providerId || !String(providerId).startsWith('account:')) {
+    return { ok: true, reason: 'custom API provider' };
+  }
+
+  if (/start-plan/i.test(providerId)) {
+    return {
+      ok: false,
+      reason:
+        `ZCode 0.18.4 无头 CLI 源码不支持 start-plan（${providerId}），仅支持 individual-coding-plan；请改用 account:bigmodel-individual-coding-plan 或在 ZCode 桌面端使用 Start Plan`,
+    };
+  }
+
+  const credPath = resolveZCodeCredentialsPath(env);
+  if (!fs.existsSync(credPath)) {
+    return {
+      ok: false,
+      reason: `未找到凭证文件 (${credPath})，请运行 tools/zcode-login-bigmodel.ps1（zcode login bigmodel）完成一次浏览器授权`,
+    };
+  }
+
+  try {
+    const obj = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+    const requiredKey = `account-provider:${providerId}:identity`;
+    if (typeof obj[requiredKey] === 'string' && obj[requiredKey].length > 0) {
+      return { ok: true, reason: 'standalone account credential ready' };
+    }
+    return {
+      ok: false,
+      reason: `尚未写入 standalone CLI 凭证（缺少 ${requiredKey}），请运行 pwsh -NoProfile -File tools/zcode-login-bigmodel.ps1（zcode login bigmodel）完成一次浏览器授权`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `读取凭证文件失败 (${credPath}): ${err.message}`,
+    };
+  }
+}

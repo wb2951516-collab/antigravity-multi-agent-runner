@@ -1,0 +1,7 @@
+node_modules/
+archive/
+test/fixtures/cli/capture-*/
+.amr-wt/
+*.log
+.DS_Store
+Thumbs.db
