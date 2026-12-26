@@ -42,6 +42,8 @@ clis:
 
 executors:
   # --- 池 1：BigModel GLM Coding Plan 套餐池（在 ZCode 中添加 BigModel Coding Plan 供应商，providerId: bigmodel-api）---
+  # 注意：ZCode 0.18.4 无头 CLI 不支持 Start Plan（account:bigmodel-start-plan），Start Plan 仅支持在 ZCode 桌面端接力使用；
+  # 常规编码建议优先 glm-flash / glm-53 / kimi，GLM-5.4 high/max 仅用于小粒度疑难任务，避免单轮思考过长撞超时。
   glm:
     cli: zcode
     zcode_model: { providerId: 'bigmodel-api', modelId: 'GLM-5.4', reasoningLevel: 'max' }

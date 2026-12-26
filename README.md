@@ -4,6 +4,8 @@
 
 `amr` 是一个 **Antigravity 插件 + 轻量级 Node.js CLI**（唯一第三方依赖：`yaml`）。它由 Antigravity 编排，把编码任务外包给本机的低成本无头 CLI（ZCode/GLM、Kimi Code、DeepSeek Harness），在独立 `git worktree` 中隔离执行，通过确定性代码护栏检查越界、主仓完整性、实际模型路由与测试结果，输出约 30 行的低 token 报告供审核、返工、合并或丢弃。
 
+> **定位说明**：`amr` 是本地 CLI 编排器，**不是 API 反代/中转服务**——所有模型推理均由本机已安装的官方 CLI 本体直连官方服务端点完成。
+
 ## 核心特性
 
 - **工作树物理隔离**：每个任务运行在 `<repo>.amr-wt/<id>`（分支 `amr/<id>`），`.amr/` 与声明的 CLI 副产物目录自动写入共享 `.git/info/exclude`。
@@ -15,6 +17,15 @@
 - **额度耗尽优雅暂停（退出码 `4`）**：识别 429 / 限流 / 5h 或周套餐耗尽，标为 `PAUSED_QUOTA`，完整保留 worktree 半成品且不消耗 `max_retries`，交由 Antigravity 询问用户是否切备用池原地接力或等待重置。
 - **两层低 Token 报告**：默认输出 ~30 行摘要；`--diff [path...]` 按需查看单文件 diff（默认排除 lockfile/构建产物、8KB UTF-8 安全截断）。
 - **并发防冲突与安全合并**：派发前精确检测 `allowed_paths` 重叠；合并时持 `merge.lock`（自动清理死 PID 锁），仅提交范围内文件，先在 worktree 合入最新主分支并重跑测试，再 squash 合并回主分支。
+
+## 已知限制与协同分工边界
+
+- **ZCode Start Plan 不支持无头 CLI**：受限于 ZCode `0.18.4` 官方无头 CLI（`zcode.cjs`）源码实现，无头模式**不支持** `account:bigmodel-start-plan`，仅支持 BigModel Coding Plan（`bigmodel-api` / `account:bigmodel-individual-coding-plan`）及自定义 API 供应商；`amr` 已在前置校验中拦截该配置以防白跑。如需消费 **Start Plan** 额度，请采用**桌面端接力**（由 Antigravity 编写任务书与隔离分支/worktree → 在 ZCode 桌面端 UI 中打开并选择 Start Plan 执行 → 回到 Antigravity 审核 diff、跑测试并合入）。
+- **无头模式适用粒度（防超时白烧额度）**：
+  - 适合走 `amr run`：边界清晰、单任务 **≤ 3–5 个文件**、约 **5–10 分钟**内可单测闭环的确定性子任务；较大需求建议由 Antigravity 拆成多个路径不重叠的小任务书并行派发。
+  - 适合走 ZCode 桌面端接力：跨越多层（如 10+ 文件）、需要复用主仓长期记忆、过程实时可视纠偏或依赖 ZCode 内部子 Agent 长程探索的任务。
+  - 常规实现建议优先使用 `glm-flash` / `glm-53` / `kimi`；大任务慎直接开 `GLM-5.4` `high`/`max` 深度思考——ZCode `--json` 为任务正常结束后一次性输出，一旦单轮思考过长触发硬超时强杀，stdout 为空且无法续接 `sessionId`。
+- **桌面端不可见无头临时会话**：`amr` 在 `<repo>.amr-wt/<id>` 隔离目录运行无头 CLI，不会自动注册到 ZCode 桌面端项目栏，且合并/丢弃后会清理临时 worktree 目录。
 
 ## 安装与配置
 
