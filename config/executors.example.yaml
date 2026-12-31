@@ -10,6 +10,11 @@ clis:
     session_regex: 'sess_[A-Za-z0-9_-]+'
     output_format: zcode-json
     extra_args: [--disallowed-tools, 'AskUserQuestion,WebFetch,WebSearch']
+    # ZCode 无头默认启用 toolsearch_mode=auto 与 lean_headless=true（隔离禁用非白名单插件，零影响桌面端，A/B 实测降 ~75% tokens）；
+    # 如需某任务或全局保留特定插件（如 context7 查库文档），可按需配置 keep_plugins，或在单条任务书覆盖。
+    toolsearch_mode: auto
+    lean_headless: true
+    keep_plugins: []
     env:
       ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '<ZCODE_INSTALL_DIR>\resources\config\provider\zcode-builtin.json'
       ZCODE_DATA_BASE_DIR: '<YOUR_ZCODE_DATA_DIR>'

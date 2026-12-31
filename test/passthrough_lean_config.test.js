@@ -130,6 +130,46 @@ test('buildExecutorInvocation passes --toolsearch-mode and --workflow-mode with 
   assert.equal(invKimi.args.includes('--workflow-mode'), false);
 });
 
+test('buildExecutorInvocation defaults zcode to toolsearch_mode=auto, lean_headless=true, keep_plugins=[], workflow_mode=null and allows opting out', () => {
+  const cfg = {
+    clis: {
+      zcode: {
+        cmd: ['node', 'zcode.cjs'],
+        prompt_args: ['-p', '{prompt}', '--cwd', '{cwd}', '--json'],
+      },
+      kimi: {
+        cmd: ['kimi.exe'],
+        prompt_args: ['-p', '{prompt}'],
+      },
+    },
+    executors: {
+      glm: { cli: 'zcode' },
+      kimi: { cli: 'kimi' },
+    },
+  };
+
+  const invDefault = buildExecutorInvocation(cfg, 'glm', { prompt: 'hi', cwd: '/wt' });
+  assert.equal(invDefault.toolsearchMode, 'auto');
+  assert.equal(invDefault.leanHeadless, true);
+  assert.deepEqual(invDefault.keepPlugins, []);
+  assert.equal(invDefault.workflowMode, null);
+  assert.equal(invDefault.args[invDefault.args.indexOf('--toolsearch-mode') + 1], 'auto');
+  assert.equal(invDefault.args.includes('--workflow-mode'), false);
+
+  const invOptOut = buildExecutorInvocation(cfg, 'glm', {
+    prompt: 'hi',
+    cwd: '/wt',
+    specOptions: { toolsearch_mode: 'off', lean_headless: false },
+  });
+  assert.equal(invOptOut.toolsearchMode, 'off');
+  assert.equal(invOptOut.leanHeadless, false);
+  assert.equal(invOptOut.args[invOptOut.args.indexOf('--toolsearch-mode') + 1], 'off');
+
+  const invKimi = buildExecutorInvocation(cfg, 'kimi', { prompt: 'hi', cwd: '/wt' });
+  assert.equal(invKimi.toolsearchMode, null);
+  assert.equal(invKimi.leanHeadless, false);
+});
+
 test('prepareZCodeLeanWorkspace disables non-whitelisted plugins in worktree .zcode/config.json and restores cleanly', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amr-lean-unit-'));
   try {

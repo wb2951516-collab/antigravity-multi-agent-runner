@@ -168,13 +168,16 @@ export function buildExecutorInvocation(
 
   const args = [...cmdPrefixArgs, ...resumeArgs, ...promptArgs, ...extraArgs, ...execArgs];
 
-  // 三层优先级：任务书 spec > 执行端档位 > CLI 全局配置
+  // 三层优先级：任务书 spec > 执行端档位 > CLI 全局配置 > CLI 默认策略（zcode 默认 toolsearch=auto + lean_headless=true）
+  const defaultToolsearchMode = cliName === 'zcode' ? 'auto' : null;
+  const defaultLeanHeadless = cliName === 'zcode';
+
   const toolsearchMode =
-    specOptions?.toolsearch_mode ?? execCfg.toolsearch_mode ?? cliCfg.toolsearch_mode ?? null;
+    specOptions?.toolsearch_mode ?? execCfg.toolsearch_mode ?? cliCfg.toolsearch_mode ?? defaultToolsearchMode;
   const workflowMode =
     specOptions?.workflow_mode ?? execCfg.workflow_mode ?? cliCfg.workflow_mode ?? null;
   const rawLean =
-    specOptions?.lean_headless ?? execCfg.lean_headless ?? cliCfg.lean_headless ?? false;
+    specOptions?.lean_headless ?? execCfg.lean_headless ?? cliCfg.lean_headless ?? defaultLeanHeadless;
   const leanHeadless = Boolean(rawLean);
   const rawKeepPlugins =
     specOptions?.keep_plugins ?? execCfg.keep_plugins ?? cliCfg.keep_plugins ?? [];

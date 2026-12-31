@@ -94,9 +94,11 @@ test('buildExecutorInvocation substitutes placeholders, handles resume and suppo
     '-p', 'hello', '--cwd', '/wt/a', '--json',
     '--disallowed-tools', 'AskUserQuestion',
     '--no-color',
+    '--toolsearch-mode', 'auto',
   ]);
   assert.equal(inv1.env.FOO, 'bar');
   assert.equal(inv1.resumed, false);
+  assert.equal(inv1.leanHeadless, true);
 
   const inv2 = buildExecutorInvocation(cfg, 'glm', {
     prompt: 'fix it',
