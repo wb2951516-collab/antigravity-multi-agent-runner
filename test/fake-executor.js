@@ -149,6 +149,71 @@ if (scenario === 'timeout') {
   fs.mkdirSync(path.join(cwd, 'docs'), { recursive: true });
   fs.writeFileSync(path.join(cwd, 'docs', 'guide.md'), '# Guide\n你好文档\n', 'utf8');
   console.log(JSON.stringify({ sessionId: 'sess_doc_001', response: '文档更新完成' }));
+} else if (scenario === 'timeout-with-edits-pass') {
+  // 写入可通过测试的范围内改动，随后挂起触发超时
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    'export function login(u) { return `ok:${u}`; }\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+    'utf8'
+  );
+  setTimeout(() => {}, 60000);
+} else if (scenario === 'timeout-with-edits-fail') {
+  // 写入但测试不通过，随后挂起触发超时
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    'export function login(u) { return "broken"; }\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+    'utf8'
+  );
+  setTimeout(() => {}, 60000);
+} else if (scenario === 'nonzero-with-edits-pass') {
+  // 写入可通过测试的改动，但进程非零异常退出（非额度错误）
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    'export function login(u) { return `ok:${u}`; }\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+    'utf8'
+  );
+  console.error('Unexpected post-write crash');
+  process.exit(5);
+} else if (scenario === 'timeout-halfway-weak-test') {
+  // 模拟只写了一半（留有 TODO），但恰好通过弱测试后超时
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    'export function login(u) { /* TODO: edge cases */ return Boolean(u); }\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.ok(login('a'));\n",
+    'utf8'
+  );
+  setTimeout(() => {}, 60000);
+} else if (scenario === 'timeout-doc-only') {
+  fs.mkdirSync(path.join(cwd, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'docs', 'guide.md'), '# Partial doc\n', 'utf8');
+  setTimeout(() => {}, 60000);
 } else {
   console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
   process.exit(1);

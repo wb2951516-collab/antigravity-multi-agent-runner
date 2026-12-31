@@ -41,9 +41,10 @@ export async function cmdMerge(taskId, options, cwd = process.cwd()) {
   }
 
   // Step 1: 前置检查
-  if (runState.status !== 'PASS' && !options.force) {
+  const isMergeableStatus = runState.status === 'PASS' || runState.status === 'PASS_RECOVERED';
+  if (!isMergeableStatus && !options.force) {
     throw new AmrError(
-      `任务 "${taskId}" 当前报告状态为 ${runState.status}（非 PASS）。请修复后重试，或确认风险后使用 --force`,
+      `任务 "${taskId}" 当前报告状态为 ${runState.status}（非 PASS/PASS_RECOVERED）。请修复后重试，或确认风险后使用 --force`,
       EXIT_VALIDATION
     );
   }
@@ -132,14 +133,15 @@ export async function cmdMerge(taskId, options, cwd = process.cwd()) {
     ].join(' | ');
 
     const attemptsCount = runState.attempts?.length || 1;
-    const forceNote = options.force && runState.status !== 'PASS' ? '\nForced: true' : '';
+    const statusNote = runState.status === 'PASS_RECOVERED' ? '\nStatus: PASS_RECOVERED' : '';
+    const forceNote = options.force && !isMergeableStatus ? '\nForced: true' : '';
     const commitMsg = [
       `amr(${taskId}): merge task`,
       '',
       `Task-Id: ${taskId}`,
       `Executor: ${runState.executor}`,
       `Attempts: ${attemptsCount}`,
-      `Checks: ${checksSummary}${forceNote}`,
+      `Checks: ${checksSummary}${statusNote}${forceNote}`,
     ].join('\n');
 
     runGit(repoRoot, ['-c', 'commit.gpgsign=false', 'commit', '-m', commitMsg]);

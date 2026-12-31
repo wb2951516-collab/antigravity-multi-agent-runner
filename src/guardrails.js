@@ -156,6 +156,9 @@ export function evaluateGuardrails({
     }
   }
 
+  const processAbnormal = timedOut || executorExitCode !== 0;
+  const hasInScopeChanges = scope.inScope.length > 0;
+
   let testFailureTail = '';
   let testVerified = false;
   let testFailed = false;
@@ -167,7 +170,13 @@ export function evaluateGuardrails({
   } else if (quotaExhausted) {
     checks.test = { status: 'SKIPPED', detail: 'paused due to quota exhaustion' };
   } else if (!testResult) {
-    checks.test = { status: 'SKIPPED', detail: 'not executed (executor failed or timed out)' };
+    checks.test = {
+      status: 'SKIPPED',
+      detail:
+        processAbnormal && !hasInScopeChanges
+          ? 'not executed (no in-scope changes after abnormal exit)'
+          : 'not executed (executor failed or timed out)',
+    };
     testFailed = true;
   } else if (testResult.timedOut) {
     checks.test = { status: 'FAIL', detail: `test timed out (${timeoutSec}s)` };
@@ -186,16 +195,11 @@ export function evaluateGuardrails({
   if (quotaExhausted && scope.pass && mainRepo.pass && !modelRouteFailed) {
     status = 'PAUSED_QUOTA';
   } else {
-    const anyFail =
-      !scope.pass ||
-      !mainRepo.pass ||
-      timedOut ||
-      executorExitCode !== 0 ||
-      testFailed ||
-      modelRouteFailed;
-
-    if (anyFail) {
+    const hardFail = !scope.pass || !mainRepo.pass || testFailed || modelRouteFailed;
+    if (hardFail) {
       status = 'FAIL';
+    } else if (processAbnormal) {
+      status = hasInScopeChanges && testVerified ? 'PASS_RECOVERED' : 'FAIL';
     } else if (!testVerified) {
       status = 'UNVERIFIED';
     } else {

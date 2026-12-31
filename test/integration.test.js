@@ -575,3 +575,135 @@ test: node tests/auth/login.test.js
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('E2E 9: outcome-based PASS_RECOVERED runs tests on abnormal exit with edits and allows merge without --force', () => {
+  const { root, repo, globalCfg } = setupFixtureRepo();
+  try {
+    // 1) 超时但有范围内改动且测试通过 -> PASS_RECOVERED (exit 0), 顶部带提醒, 直接 merge 无需 --force
+    const specPass = writeSpec(
+      root,
+      'pr-pass.md',
+      `---
+id: pr-timeout-pass
+executor: fake-main
+allowed_paths:
+  - src/auth/**
+  - tests/auth/**
+test: node tests/auth/login.test.js
+timeout_sec: 1
+---
+超时但代码和测试已就绪
+`
+    );
+    const rPass = runAmr(repo, globalCfg, ['run', '--spec', specPass], {
+      FAKE_SCENARIO: 'timeout-with-edits-pass',
+    });
+    assert.equal(rPass.exitCode, 0, rPass.stdout + rPass.stderr);
+    assert.match(rPass.stdout, /STATUS: PASS_RECOVERED/);
+    assert.match(rPass.stdout, /RECOVERY NOTICE/);
+    assert.match(rPass.stdout, /test=PASS/);
+    assert.match(rPass.stdout, /timeout=FAIL/);
+
+    const mPass = runAmr(repo, globalCfg, ['merge', 'pr-timeout-pass']);
+    assert.equal(mPass.exitCode, 0, mPass.stdout + mPass.stderr);
+    const commitMsg = execFileSync('git', ['log', '-1', '--pretty=%B'], { cwd: repo, encoding: 'utf8' });
+    assert.match(commitMsg, /Status: PASS_RECOVERED/);
+    assert.doesNotMatch(commitMsg, /Forced: true/);
+
+    // 2) 超时但有改动且测试失败 -> FAIL (exit 124), 测试确实被执行并输出失败尾部
+    const specFail = writeSpec(
+      root,
+      'pr-fail.md',
+      `---
+id: pr-timeout-fail
+executor: fake-main
+allowed_paths:
+  - src/auth/**
+  - tests/auth/**
+test: node tests/auth/login.test.js
+timeout_sec: 1
+---
+超时且测试失败
+`
+    );
+    const rFail = runAmr(repo, globalCfg, ['run', '--spec', specFail], {
+      FAKE_SCENARIO: 'timeout-with-edits-fail',
+    });
+    assert.equal(rFail.exitCode, 124, rFail.stdout + rFail.stderr);
+    assert.match(rFail.stdout, /STATUS: FAIL/);
+    assert.match(rFail.stdout, /test=FAIL/);
+    assert.match(rFail.stdout, /TEST FAILURE TAIL/);
+    runAmr(repo, globalCfg, ['discard', 'pr-timeout-fail', '--yes']);
+
+    // 3) 非零退出但改动通过测试 -> PASS_RECOVERED (exit 0)
+    const specNzPass = writeSpec(
+      root,
+      'pr-nz-pass.md',
+      `---
+id: pr-nonzero-pass
+executor: fake-main
+allowed_paths:
+  - src/auth/**
+  - tests/auth/**
+test: node tests/auth/login.test.js
+---
+非零退出但通过测试
+`
+    );
+    const rNz = runAmr(repo, globalCfg, ['run', '--spec', specNzPass], {
+      FAKE_SCENARIO: 'nonzero-with-edits-pass',
+    });
+    assert.equal(rNz.exitCode, 0, rNz.stdout + rNz.stderr);
+    assert.match(rNz.stdout, /STATUS: PASS_RECOVERED/);
+    assert.match(rNz.stdout, /executor=FAIL \(exit=5\)/);
+    runAmr(repo, globalCfg, ['discard', 'pr-nonzero-pass', '--yes']);
+
+    // 4) 写了一半但过弱测试 -> PASS_RECOVERED 且报告明确提醒必须审完整 diff
+    const specHalf = writeSpec(
+      root,
+      'pr-half.md',
+      `---
+id: pr-halfway
+executor: fake-main
+allowed_paths:
+  - src/auth/**
+  - tests/auth/**
+test: node tests/auth/login.test.js
+timeout_sec: 1
+---
+写了一半通过弱测试
+`
+    );
+    const rHalf = runAmr(repo, globalCfg, ['run', '--spec', specHalf], {
+      FAKE_SCENARIO: 'timeout-halfway-weak-test',
+    });
+    assert.equal(rHalf.exitCode, 0, rHalf.stdout + rHalf.stderr);
+    assert.match(rHalf.stdout, /STATUS: PASS_RECOVERED/);
+    assert.match(rHalf.stdout, /完整 diff/);
+    runAmr(repo, globalCfg, ['discard', 'pr-halfway', '--yes']);
+
+    // 5) 超时 + 有改动 + 无可执行测试 (test: none) -> 仍判 FAIL (exit 124)
+    const specNoTest = writeSpec(
+      root,
+      'pr-notest.md',
+      `---
+id: pr-timeout-notest
+executor: fake-main
+allowed_paths:
+  - docs/**
+test:
+  none: 纯文档
+timeout_sec: 1
+---
+无测试兜底的超时改动
+`
+    );
+    const rNoTest = runAmr(repo, globalCfg, ['run', '--spec', specNoTest], {
+      FAKE_SCENARIO: 'timeout-doc-only',
+    });
+    assert.equal(rNoTest.exitCode, 124, rNoTest.stdout + rNoTest.stderr);
+    assert.match(rNoTest.stdout, /STATUS: FAIL/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

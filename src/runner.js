@@ -9,6 +9,7 @@ import {
   snapshotRefs,
   snapshotStatus,
 } from './git.js';
+import { checkScope } from './glob.js';
 import { evaluateGuardrails, evaluateMainRepo } from './guardrails.js';
 import { detectQuotaExhaustion, parseExecutorOutput } from './parser.js';
 import { runCommandWithTimeout, runShellTest } from './process.js';
@@ -260,10 +261,15 @@ export async function executeAttempt({
 
   // worktree 改动文件（包含新文件、删除、以及若执行端擅自提交的文件）
   const changedFiles = getWorktreeChangedFiles(runState.worktreePath, runState.baseSha);
+  const scopePreview = checkScope(changedFiles, spec.allowed_paths, invocation.ignoredArtifacts);
 
-  // 运行测试命令（若已配置且执行端未失败/未超时）
+  // 结果导向：只要未触发额度暂停，且（进程正常结束 或 allowed_paths 内存在改动），即执行 spec.test
   let testResult = null;
-  if (spec.test.command && execRes.exitCode === 0 && !execRes.timedOut) {
+  const shouldRunTest =
+    Boolean(spec.test.command) &&
+    !quota.isQuotaExhausted &&
+    ((execRes.exitCode === 0 && !execRes.timedOut) || scopePreview.inScope.length > 0);
+  if (shouldRunTest) {
     const tr = await runShellTest(spec.test.command, runState.worktreePath, spec.timeout_sec);
     const combinedOutput = [tr.stdout, tr.stderr].filter(Boolean).join('\n');
     testResult = {
@@ -414,10 +420,16 @@ export async function executeAttempt({
   writeRunJson(repoRoot, spec.id, runState);
 
   let exitCode = EXIT_OK;
-  if (execRes.timedOut || testResult?.timedOut) {
-    exitCode = EXIT_TIMEOUT;
+  if (
+    guardrails.status === 'PASS' ||
+    guardrails.status === 'PASS_RECOVERED' ||
+    guardrails.status === 'UNVERIFIED'
+  ) {
+    exitCode = EXIT_OK;
   } else if (isQuotaPaused) {
     exitCode = EXIT_QUOTA;
+  } else if (execRes.timedOut || testResult?.timedOut) {
+    exitCode = EXIT_TIMEOUT;
   } else if (guardrails.status === 'FAIL') {
     exitCode = EXIT_GUARDRAIL;
   }

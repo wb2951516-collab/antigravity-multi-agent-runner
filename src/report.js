@@ -23,6 +23,11 @@ export function renderReportMarkdown({
   const lines = [];
   lines.push(`# amr report: ${taskId}`);
   lines.push(`STATUS: ${status} (attempt ${attempt}) | executor: ${executor}`);
+  if (status === 'PASS_RECOVERED') {
+    lines.push(
+      'RECOVERY NOTICE: 进程曾超时或异常退出，但 allowed_paths 内改动已通过校验与测试。代码可能未写完或仅通过弱测试，合并前请重点审核完整 diff。'
+    );
+  }
 
   const checkParts = [
     `scope=${checks.scope.status} (${checks.scope.detail})`,

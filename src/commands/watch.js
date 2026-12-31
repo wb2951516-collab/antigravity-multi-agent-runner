@@ -66,12 +66,17 @@ export async function cmdWatch(taskId, options = {}, cwd = process.cwd()) {
   const header = [
     `# amr watch: ${runState.id}`,
     `LIFECYCLE: ${runState.lifecycle} | STATUS: ${runState.status} | EXECUTOR: ${runState.executor}`,
+  ];
+  if (runState.status === 'PASS_RECOVERED') {
+    header.push('RECOVERY NOTICE: 进程曾异常结束但结果通过测试，合并前请重点审核完整 diff。');
+  }
+  header.push(
     `SESSION: ${progress?.sessionId || runState.sessionId || '(pending)'} | MODEL: ${
       progress?.providerId && progress?.modelId ? `${progress.providerId}/${progress.modelId}` : '(pending)'
     }`,
     `PROGRESS: ${formatProgressBrief(progress)}`,
-    'TIMELINE:',
-  ];
+    'TIMELINE:'
+  );
   process.stdout.write(`${header.join('\n')}\n`);
 
   let printedCount = 0;
@@ -101,6 +106,9 @@ export async function cmdWatch(taskId, options = {}, cwd = process.cwd()) {
       process.stdout.write(
         `--- 任务已结束: LIFECYCLE=${latestRun?.lifecycle || 'UNKNOWN'} STATUS=${latestRun?.status || 'UNKNOWN'} | ${formatProgressBrief(finalProgress)} ---\n`
       );
+      if (latestRun?.status === 'PASS_RECOVERED') {
+        process.stdout.write('RECOVERY NOTICE: 进程曾异常结束但结果通过测试，合并前请重点审核完整 diff。\n');
+      }
       break;
     }
   }
