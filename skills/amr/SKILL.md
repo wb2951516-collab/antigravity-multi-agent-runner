@@ -23,7 +23,8 @@ All `amr` subcommands MUST run outside restricted sandboxes (worktrees live at `
 | `amr report <id> [--diff [path...]] [--json]` | Layer 1 (~30-line summary) or Layer 2 (per-file diff, 8KB default cap, excludes lockfiles/build artifacts) |
 | `amr merge <id> [--force]` | Stage only `allowed_paths`, merge latest base branch in worktree, re-run tests, squash-merge to main, log to `merge.log`, clean worktree/branch |
 | `amr discard <id> --yes` | Export full backup patch (`discarded.patch`) then delete worktree and branch |
-| `amr status [--json]` | Show all tasks, lifecycle (`RUNNING`/`ACTIVE`/`MERGED`/`DISCARDED`), and guardrail status |
+| `amr status [--json]` | Show all tasks, lifecycle (`RUNNING`/`ACTIVE`/`MERGED`/`DISCARDED`), live progress (phase/iter/files/tokens), and guardrail status |
+| `amr watch <id> [--follow] [--json]` | Inspect live progress snapshot and event timeline of a task (`--follow` streams updates until completion) |
 
 **Exit codes:** `0` success (`PASS`/`UNVERIFIED`) | `2` validation/preflight error (executor not started) | `3` guardrail `FAIL` | `4` quota exhausted / rate limited (`PAUSED_QUOTA`, worktree preserved, does not consume retries) | `124` timeout | `1` other error.
 
@@ -35,7 +36,7 @@ All `amr` subcommands MUST run outside restricted sandboxes (worktrees live at `
 - For ZCode profiles declaring `zcode_model`, `amr` injects a temporary read-only `provider_config` snapshot per run and audits the actual routed `providerId/modelId` from ZCode logs (`model-route` guardrail) to prevent silent fallback to a paid API pool.
 - **Dispatch Routing Gate (Headless `amr` vs. ZCode Desktop Handoff):**
   - **Use headless `amr run`** only for well-scoped, deterministic tasks: typically **<= 3–5 files** (single focused module), clear acceptance tests, and completable in **5–10 min**. For larger work, split into disjoint parallel specs across `zcode`/`kimi`/`dsh` instead of packing everything into one monolithic spec.
-  - **Match reasoning tier to task size:** use `glm-flash` / `glm-53` / `kimi` for routine implementation; reserve `GLM-5.4` `high`/`max` for small, focused hard problems (large specs with `high`/`max` can spend 10+ min in a single reasoning turn and hit hard timeout with zero buffered `--json` output, losing `sessionId` and burning quota).
+  - **Match reasoning tier & timeout to GLM-5.4 loop architecture:** GLM models only have **three** reasoning tiers: `low`, `high`, and `max`. `GLM-5.4` uses a loop architecture where a single deep-reasoning turn can legitimately take 5–13+ min. For `zcode`, `amr` defaults `max_timeout_sec` to `0` (no hard cap — wait for natural completion + auto-recover if the process hangs >15s after `turn.completed`) and streams live progress to `stderr` / `.git/amr/tasks/<id>/progress.json` / `timeline.log` (inspectable via `amr status` or `amr watch <id>`). Let `amr` finish and notify before Antigravity intervenes; set an explicit `max_timeout_sec: <sec>` only when you intentionally want a hard cutoff.
   - **Use ZCode Desktop Handoff (do NOT force into headless `amr`)** whenever: (a) the user wants to consume the **Start Plan** pool (unsupported by ZCode `0.18.4` headless CLI), (b) the task spans many files/layers (e.g., 10+ files across SQL/shell/backend/tests) that benefit from ZCode's own subagent delegation, main-repo memory, or live steering, or (c) requirements are exploratory/interactive. In desktop handoff, Antigravity still drafts the spec and prepares an isolated branch/worktree if needed, the user runs it in ZCode Desktop, and Antigravity reviews the diff, runs tests, and merges.
 
 ### 2. Write a Valid Task Spec
@@ -50,6 +51,7 @@ allowed_paths:
   - tests/auth/**
 test: npm test -- auth
 timeout_sec: 1800
+max_timeout_sec: 0
 ---
 ## 目标
 实现 `login(user)` 并补充单元测试。
@@ -64,6 +66,8 @@ timeout_sec: 1800
 - `id`: `^[a-z0-9._-]+$`, unique across existing `.git/amr/tasks/`.
 - `allowed_paths`: non-empty, narrow relative globs. Never use `**`, `*`, `/`, or `..`.
 - `test`: executable test command string, or `{ none: "<explicit justification>" }`. Without an executable test, the highest possible status is `UNVERIFIED`.
+- `timeout_sec`: soft observation threshold in seconds (default `1800`).
+- `max_timeout_sec`: optional hard timeout ceiling in seconds. `0` means **no hard cap** (wait for natural completion; default for `zcode` CLI). Positive integers must be `>= timeout_sec`.
 - For parallel tasks, ensure `allowed_paths` are disjoint; overlapping paths are rejected with exit code `2`.
 
 ### 3. Dispatch in Background (No Polling)

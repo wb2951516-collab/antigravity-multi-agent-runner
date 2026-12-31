@@ -1,0 +1,501 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export function normalizeComparePath(p) {
+  if (!p) return '';
+  let normalized = String(p).trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (process.platform === 'win32' || /^[A-Za-z]:\//.test(normalized)) {
+    normalized = normalized.toLowerCase();
+  }
+  return normalized;
+}
+
+export function formatDurationCompact(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem > 0 ? `${m}m${String(rem).padStart(2, '0')}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return `${h}h${String(remM).padStart(2, '0')}m`;
+}
+
+export function formatTokensCompact(tokens) {
+  const n = Number(tokens) || 0;
+  if (n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
+
+export function formatProgressBrief(progress) {
+  if (!progress) return '-';
+  const parts = [];
+  if (progress.phase) {
+    let phaseLabel = progress.phase;
+    if (progress.phase === 'thinking' && progress.currentCallElapsedSec > 0) {
+      phaseLabel = `thinking ${formatDurationCompact(progress.currentCallElapsedSec)}`;
+    } else if (progress.phase === 'tool_running' && progress.activeToolName) {
+      const toolSec = progress.activeToolElapsedSec > 0 ? ` ${formatDurationCompact(progress.activeToolElapsedSec)}` : '';
+      phaseLabel = `tool:${progress.activeToolName}${toolSec}`;
+    } else if (progress.phase === 'generating') {
+      phaseLabel = 'generating';
+    }
+    if (Number.isInteger(progress.iteration) && progress.iteration >= 0) {
+      parts.push(`iter ${progress.iteration}`);
+    }
+    parts.push(phaseLabel);
+  }
+  if (typeof progress.changedFilesCount === 'number') {
+    parts.push(`${progress.changedFilesCount} files`);
+  }
+  if (progress.totalTokens > 0) {
+    parts.push(`${formatTokensCompact(progress.totalTokens)} tok`);
+  }
+  if (progress.elapsedSec > 0) {
+    parts.push(`elapsed ${formatDurationCompact(progress.elapsedSec)}`);
+  }
+  return parts.join(' · ') || '-';
+}
+
+function getCandidateLogFilesForTime(logDir, nowMs) {
+  if (!logDir || !fs.existsSync(logDir)) return [];
+  const dNow = new Date(nowMs);
+  const dPrev = new Date(nowMs - 24 * 60 * 60 * 1000);
+  const dNext = new Date(nowMs + 24 * 60 * 60 * 1000);
+  const dates = new Set();
+  for (const d of [dPrev, dNow, dNext]) {
+    dates.add(d.toISOString().slice(0, 10));
+    dates.add(
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    );
+  }
+  const files = [];
+  for (const dateStr of dates) {
+    const f = path.join(logDir, `zcode-${dateStr}.jsonl`);
+    if (fs.existsSync(f)) files.push(f);
+  }
+  return files;
+}
+
+export class ZCodeObserver {
+  constructor({
+    worktreePath,
+    logDir = path.join(os.homedir(), '.zcode', 'cli', 'log'),
+    progressPath = null,
+    timelinePath = null,
+    sessionIdHint = null,
+    startMs = Date.now(),
+    getChangedFilesCount = null,
+    onEventLine = null,
+  }) {
+    this.worktreePath = worktreePath;
+    this.normWorktreePath = normalizeComparePath(worktreePath);
+    this.logDir = logDir;
+    this.progressPath = progressPath;
+    this.timelinePath = timelinePath;
+    this.startMs = startMs;
+    this.getChangedFilesCount = getChangedFilesCount;
+    this.onEventLine = onEventLine;
+
+    this.fileOffsets = new Map();
+    this.fileRemainders = new Map();
+
+    // 初始化当前已存在日志文件的读取位置到文件末尾（避免全量扫历史日志）
+    for (const f of getCandidateLogFilesForTime(this.logDir, this.startMs)) {
+      try {
+        const size = fs.statSync(f).size;
+        this.fileOffsets.set(f, size);
+      } catch {}
+    }
+
+    this.state = {
+      sessionId: sessionIdHint || null,
+      traceId: null,
+      providerId: null,
+      modelId: null,
+      phase: 'starting',
+      iteration: 0,
+      modelCallsStarted: 0,
+      modelCallsCompleted: 0,
+      maxModelCallSec: 0,
+      toolCallCount: 0,
+      activeToolName: null,
+      activeToolStartedAtMs: null,
+      currentRequestStartMs: null,
+      firstContentAtMs: null,
+      totalTokens: 0,
+      lastInputTokens: 0,
+      totalOutputTokens: 0,
+      totalReasoningChars: 0,
+      mcpServerCount: null,
+      mcpToolCount: null,
+      usedBackgroundBash: false,
+      turnCompleted: false,
+      turnCompletedAtMs: null,
+      lastEventAtMs: this.startMs,
+      lastEventName: 'started',
+      changedFilesCount: 0,
+      lastFilesCheckMs: 0,
+      extensionsCount: 0,
+      errorMessages: [],
+      timelineTail: [],
+    };
+
+    if (this.timelinePath) {
+      fs.mkdirSync(path.dirname(this.timelinePath), { recursive: true });
+      fs.writeFileSync(this.timelinePath, '', 'utf8');
+    }
+    this._writeProgress(this.startMs);
+  }
+
+  _emitLine(text, nowMs = Date.now()) {
+    const elapsed = formatDurationCompact((nowMs - this.startMs) / 1000);
+    const line = `[amr][+${elapsed}] ${text}`;
+    this.state.timelineTail.push(line);
+    if (this.state.timelineTail.length > 30) {
+      this.state.timelineTail.shift();
+    }
+    if (this.timelinePath) {
+      try {
+        fs.appendFileSync(this.timelinePath, `${line}\n`, 'utf8');
+      } catch {}
+    }
+    if (this.onEventLine) {
+      try {
+        this.onEventLine(line, this.getSummary(nowMs));
+      } catch {}
+    }
+  }
+
+  recordNote(text, nowMs = Date.now()) {
+    this._emitLine(text, nowMs);
+    this._writeProgress(nowMs);
+  }
+
+  recordExtension(reason, nowMs = Date.now()) {
+    this.state.extensionsCount += 1;
+    this._emitLine(`软超时宽限 #${this.state.extensionsCount}：${reason}`, nowMs);
+    this._writeProgress(nowMs);
+  }
+
+  poll(nowMs = Date.now()) {
+    const files = getCandidateLogFilesForTime(this.logDir, nowMs);
+    for (const file of files) {
+      this._readFileIncrement(file, nowMs);
+    }
+
+    if (this.getChangedFilesCount && nowMs - this.state.lastFilesCheckMs >= 10000) {
+      this.state.lastFilesCheckMs = nowMs;
+      try {
+        const cnt = this.getChangedFilesCount();
+        if (typeof cnt === 'number' && cnt !== this.state.changedFilesCount) {
+          this.state.changedFilesCount = cnt;
+          this._emitLine(`工作区变更文件数更新: ${cnt} 个`, nowMs);
+        }
+      } catch {}
+    }
+
+    this._writeProgress(nowMs);
+    return this.getSummary(nowMs);
+  }
+
+  _readFileIncrement(file, nowMs) {
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return;
+    }
+
+    let offset = this.fileOffsets.has(file) ? this.fileOffsets.get(file) : 0;
+    if (stat.size < offset) {
+      // 文件被轮转或截断
+      offset = 0;
+      this.fileRemainders.set(file, '');
+    }
+    if (stat.size === offset) return;
+
+    const toRead = stat.size - offset;
+    const buf = Buffer.alloc(toRead);
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+      this.fileOffsets.set(file, offset + bytesRead);
+      const chunkText = (this.fileRemainders.get(file) || '') + buf.subarray(0, bytesRead).toString('utf8');
+      const lines = chunkText.split(/\r?\n/);
+      const remainder = lines.pop() ?? '';
+      this.fileRemainders.set(file, remainder);
+
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        this._handleLogLine(line, nowMs);
+      }
+    } catch {
+      // 忽略单次读冲突，下次轮询重试
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+    }
+  }
+
+  _handleLogLine(line, nowMs) {
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return;
+    }
+
+    const ev = String(obj.event || '');
+    const ctx = obj.context || {};
+    const tsMs = obj.timestamp ? Date.parse(obj.timestamp) : nowMs;
+    const validTsMs = Number.isFinite(tsMs) ? tsMs : nowMs;
+
+    // 跳过早于本次进程启动的旧日志（预留 5 秒时钟裕量）
+    if (validTsMs < this.startMs - 5000) return;
+
+    // 1. 尝试按 workingDirectory 绑定当前 worktree 对应的 sessionId
+    if (!this.state.sessionId) {
+      if (
+        (ev === 'bootstrap.app.startup.runtime_config.completed' ||
+          ev === 'bootstrap.app.startup.completed' ||
+          ev === 'session.resumed') &&
+        ctx.workingDirectory &&
+        normalizeComparePath(ctx.workingDirectory) === this.normWorktreePath &&
+        obj.sessionId
+      ) {
+        this.state.sessionId = String(obj.sessionId);
+        if (obj.traceId) this.state.traceId = String(obj.traceId);
+        this.state.phase = 'starting';
+        this.state.lastEventAtMs = validTsMs;
+        this.state.lastEventName = ev;
+        this._emitLine(`已绑定 ZCode 会话: ${this.state.sessionId}`, validTsMs);
+      }
+      if (!this.state.sessionId) return;
+    }
+
+    // 2. 严格按 sessionId 过滤，彻底隔离并发任务与桌面端
+    if (obj.sessionId && String(obj.sessionId) !== this.state.sessionId) {
+      return;
+    }
+    if (!obj.sessionId) {
+      if (!this.state.traceId || String(obj.traceId || '') !== this.state.traceId) {
+        return;
+      }
+    }
+    if (!this.state.traceId && obj.traceId) {
+      this.state.traceId = String(obj.traceId);
+    }
+
+    this.state.lastEventAtMs = validTsMs;
+    this.state.lastEventName = ev;
+
+    if (ctx.providerId && ctx.modelId) {
+      this.state.providerId = String(ctx.providerId);
+      this.state.modelId = String(ctx.modelId);
+    }
+
+    if (ev === 'mcp.startup.completed') {
+      this.state.mcpServerCount = ctx.serverCount ?? null;
+      this.state.mcpToolCount = ctx.toolCount ?? null;
+      const sec = obj.durationMs ? (obj.durationMs / 1000).toFixed(1) : '?';
+      this._emitLine(`MCP 加载完成 (${ctx.serverCount ?? '?'} servers / ${ctx.toolCount ?? '?'} tools, ${sec}s)`, validTsMs);
+      return;
+    }
+
+    if (ev === 'model.request.started') {
+      this.state.phase = 'thinking';
+      this.state.modelCallsStarted += 1;
+      if (Number.isInteger(ctx.iteration)) this.state.iteration = ctx.iteration;
+      this.state.currentRequestStartMs = validTsMs;
+      this.state.firstContentAtMs = null;
+      this.state.activeToolName = null;
+      this.state.activeToolStartedAtMs = null;
+      this._emitLine(`第 ${this.state.modelCallsStarted} 次模型调用开始 (iter=${this.state.iteration})`, validTsMs);
+      return;
+    }
+
+    if (ev === 'ttft.model.first_content') {
+      this.state.firstContentAtMs = validTsMs;
+      if (ctx.outputKind === 'reasoning') {
+        this.state.phase = 'thinking';
+      } else if (ctx.outputKind === 'text' || ctx.outputKind === 'tool') {
+        this.state.phase = 'generating';
+      }
+      return;
+    }
+
+    if (ev === 'ttft.model.first_text') {
+      this.state.phase = 'generating';
+      const thinkSec = obj.durationMs ? Math.round(obj.durationMs / 1000) : null;
+      if (thinkSec !== null && thinkSec >= 30) {
+        this._emitLine(`长思考完成，开始生成正文/工具调用 (思考耗时 ${formatDurationCompact(thinkSec)})`, validTsMs);
+      }
+      return;
+    }
+
+    if (ev === 'model.sdk.stream.completed') {
+      this.state.modelCallsCompleted += 1;
+      const callSec = obj.durationMs ? Number((obj.durationMs / 1000).toFixed(1)) : 0;
+      if (callSec > this.state.maxModelCallSec) {
+        this.state.maxModelCallSec = callSec;
+      }
+      const reasoningChars = Number(ctx.reasoningDeltaChars) || 0;
+      this.state.totalReasoningChars += reasoningChars;
+      const usage = ctx.usage || {};
+      if (typeof usage.inputTokens === 'number') this.state.lastInputTokens = usage.inputTokens;
+      if (typeof usage.outputTokens === 'number') this.state.totalOutputTokens += usage.outputTokens;
+      if (typeof usage.totalTokens === 'number' && usage.totalTokens > this.state.totalTokens) {
+        this.state.totalTokens = usage.totalTokens;
+      }
+      this.state.currentRequestStartMs = null;
+      this.state.phase = 'running';
+
+      const detailParts = [`耗时 ${formatDurationCompact(callSec)}`];
+      if (reasoningChars > 0) detailParts.push(`reasoning ${reasoningChars} chars`);
+      if (usage.outputTokens) detailParts.push(`out ${formatTokensCompact(usage.outputTokens)}`);
+      if (ctx.toolCallCount > 0) detailParts.push(`tools=${ctx.toolCallCount}`);
+      this._emitLine(`第 ${this.state.modelCallsCompleted} 次模型调用完成 (${detailParts.join(', ')})`, validTsMs);
+      return;
+    }
+
+    if (ev === 'model.request.completed' && obj.module === 'core.runtime') {
+      if (typeof ctx.totalTokens === 'number' && ctx.totalTokens > this.state.totalTokens) {
+        this.state.totalTokens = ctx.totalTokens;
+      }
+      return;
+    }
+
+    if (ev === 'tool.call.started') {
+      this.state.phase = 'tool_running';
+      this.state.toolCallCount += 1;
+      this.state.activeToolName = ctx.toolName ? String(ctx.toolName) : 'unknown';
+      this.state.activeToolStartedAtMs = validTsMs;
+      if (['Write', 'Edit', 'MultiEdit', 'Bash', 'Agent', 'Task'].includes(this.state.activeToolName)) {
+        this._emitLine(`调用工具: ${this.state.activeToolName} (#${this.state.toolCallCount})`, validTsMs);
+      }
+      return;
+    }
+
+    if (ev === 'tool.bash.process.started' && ctx.runInBackground === true) {
+      this.state.usedBackgroundBash = true;
+      this._emitLine('警告: 执行端启动了后台 Bash 进程 (runInBackground=true)', validTsMs);
+      return;
+    }
+
+    if (ev === 'tool.call.completed') {
+      const toolName = ctx.toolName ? String(ctx.toolName) : this.state.activeToolName;
+      const sec = obj.durationMs ? (obj.durationMs / 1000).toFixed(1) : null;
+      if (toolName === 'Bash' && obj.durationMs >= 10000) {
+        this._emitLine(`工具 Bash 完成 (${sec}s)`, validTsMs);
+      }
+      this.state.activeToolName = null;
+      this.state.activeToolStartedAtMs = null;
+      if (!this.state.turnCompleted) {
+        this.state.phase = 'running';
+      }
+      return;
+    }
+
+    if (ev === 'turn.completed') {
+      this.state.turnCompleted = true;
+      this.state.turnCompletedAtMs = validTsMs;
+      this.state.phase = 'turn_completed';
+      this.state.currentRequestStartMs = null;
+      this.state.activeToolName = null;
+      this.state.activeToolStartedAtMs = null;
+      const totalTools = ctx.toolCallCount ?? this.state.toolCallCount;
+      this._emitLine(
+        `ZCode 主循环已完成 (turn.completed, 工具=${totalTools}, 累计tokens=${formatTokensCompact(this.state.totalTokens)})`,
+        validTsMs
+      );
+      return;
+    }
+
+    if (
+      obj.level === 'error' ||
+      /rate_limit|quota|429|model\.request\.failed/i.test(ev) ||
+      /rate_limit|quota|429/i.test(String(ctx.code || ''))
+    ) {
+      const parts = [obj.message, ctx.code, ctx.error, ctx.reason].filter(Boolean).map(String);
+      if (parts.length > 0) {
+        const msg = parts.join(' | ');
+        this.state.errorMessages.push(msg);
+        this._emitLine(`错误事件: ${msg}`, validTsMs);
+      }
+    }
+  }
+
+  isTurnCompletedStuck(nowMs = Date.now(), graceMs = 15000) {
+    if (!this.state.turnCompleted || !this.state.turnCompletedAtMs) return false;
+    return nowMs - this.state.turnCompletedAtMs >= graceMs;
+  }
+
+  isActive(nowMs = Date.now()) {
+    // 只要已绑定会话且未完成、未出现致命错误，就认为处于活跃执行中
+    // 注意：GLM-5.4 单轮 reasoning 可能长达 10~15 分钟且期间无新日志行，必须判定为活跃
+    if (this.state.turnCompleted) return true;
+    if (this.state.errorMessages.length > 0) return false;
+    if (this.state.sessionId) {
+      return ['starting', 'thinking', 'generating', 'tool_running', 'running'].includes(this.state.phase);
+    }
+    // 启动初期（尚未绑定 session）给足 120s 启动宽限
+    return nowMs - this.startMs < 120_000;
+  }
+
+  getSummary(nowMs = Date.now()) {
+    const elapsedSec = Math.max(0, Math.round((nowMs - this.startMs) / 1000));
+    const currentCallElapsedSec = this.state.currentRequestStartMs
+      ? Math.max(0, Math.round((nowMs - this.state.currentRequestStartMs) / 1000))
+      : 0;
+    const activeToolElapsedSec = this.state.activeToolStartedAtMs
+      ? Math.max(0, Math.round((nowMs - this.state.activeToolStartedAtMs) / 1000))
+      : 0;
+
+    return {
+      sessionId: this.state.sessionId,
+      traceId: this.state.traceId,
+      providerId: this.state.providerId,
+      modelId: this.state.modelId,
+      phase: this.state.phase,
+      iteration: this.state.iteration,
+      modelCallsStarted: this.state.modelCallsStarted,
+      modelCallsCompleted: this.state.modelCallsCompleted,
+      maxModelCallSec: Math.round(Math.max(this.state.maxModelCallSec, currentCallElapsedSec)),
+      currentCallElapsedSec,
+      toolCallCount: this.state.toolCallCount,
+      activeToolName: this.state.activeToolName,
+      activeToolElapsedSec,
+      totalTokens: this.state.totalTokens,
+      lastInputTokens: this.state.lastInputTokens,
+      totalOutputTokens: this.state.totalOutputTokens,
+      totalReasoningChars: this.state.totalReasoningChars,
+      mcpServerCount: this.state.mcpServerCount,
+      mcpToolCount: this.state.mcpToolCount,
+      usedBackgroundBash: this.state.usedBackgroundBash,
+      turnCompleted: this.state.turnCompleted,
+      changedFilesCount: this.state.changedFilesCount,
+      extensionsCount: this.state.extensionsCount,
+      elapsedSec,
+      lastEventName: this.state.lastEventName,
+      updatedAt: new Date(nowMs).toISOString(),
+      errorText: this.state.errorMessages.join('\n'),
+      timelineTail: [...this.state.timelineTail],
+    };
+  }
+
+  _writeProgress(nowMs) {
+    if (!this.progressPath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.progressPath), { recursive: true });
+      fs.writeFileSync(this.progressPath, `${JSON.stringify(this.getSummary(nowMs), null, 2)}\n`, 'utf8');
+    } catch {}
+  }
+}

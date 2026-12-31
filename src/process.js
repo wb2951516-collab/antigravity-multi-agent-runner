@@ -8,10 +8,15 @@ const MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
 export function killProcessTree(pid) {
   if (!pid) return;
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+    const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
       windowsHide: true,
       stdio: 'ignore',
     });
+    if (res.error || res.status !== 0) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
   } else {
     try {
       process.kill(-pid, 'SIGKILL');
@@ -48,7 +53,13 @@ export function runCommandWithTimeout({
   cwd,
   env = {},
   timeoutSec = 1800,
+  maxTimeoutSec = null,
+  softExtendSec = 300,
+  pollIntervalMs = 2000,
   logFile = null,
+  onTick = null,
+  shouldExtend = null,
+  shouldFinishEarly = null,
 }) {
   return new Promise((resolve) => {
     const resolved = resolveExecutableCommand(cmd, args);
@@ -72,12 +83,30 @@ export function runCommandWithTimeout({
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let timedOut = false;
+    let completedGracefullyAfterTurn = false;
+    let extensionsCount = 0;
     let settled = false;
+
+    const baseTimeoutSec = Math.max(1, timeoutSec);
+    // maxTimeoutSec === null: 传统固定超时 (= timeoutSec)
+    // maxTimeoutSec === 0: 不设硬上限，软观察点到达后若活跃继续顺延直到自然结束
+    // maxTimeoutSec > 0: 软超时后若活跃可顺延至 Math.max(baseTimeoutSec, maxTimeoutSec)
+    const unlimitedHardCap = maxTimeoutSec === 0;
+    const hardCapSec = unlimitedHardCap
+      ? Infinity
+      : maxTimeoutSec !== null
+        ? Math.max(baseTimeoutSec, maxTimeoutSec)
+        : baseTimeoutSec;
+    const stepSec = Math.max(1, softExtendSec);
+    let currentDeadlineMs = startMs + baseTimeoutSec * 1000;
+    let timer = null;
+    let poller = null;
 
     const finalize = (exitCode, errorMessage = null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (poller) clearInterval(poller);
       const durationSec = Number(((Date.now() - startMs) / 1000).toFixed(2));
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
@@ -85,6 +114,9 @@ export function runCommandWithTimeout({
         resolve({
           exitCode,
           timedOut,
+          completedGracefullyAfterTurn,
+          extensionsCount,
+          effectiveTimeoutSec: unlimitedHardCap ? 0 : Math.round((currentDeadlineMs - startMs) / 1000),
           durationSec,
           stdout,
           stderr,
@@ -97,11 +129,97 @@ export function runCommandWithTimeout({
       }
     };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let finishing = false;
+    const killAndFinalize = (exitCode, errorMessage = null) => {
+      if (settled || finishing) return;
+      finishing = true;
+      if (timer) clearTimeout(timer);
+      if (poller) clearInterval(poller);
       killProcessTree(child.pid);
-      finalize(EXIT_TIMEOUT, `执行超时 (${timeoutSec}s)`);
-    }, Math.max(1, timeoutSec) * 1000);
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      // 等待子进程真正退出释放 Windows 文件/目录锁后再 finalize（最长等待 1500ms 兜底）
+      const fallback = setTimeout(() => {
+        finalize(exitCode, errorMessage);
+      }, 1500);
+      child.once('close', () => {
+        clearTimeout(fallback);
+        finalize(exitCode, errorMessage);
+      });
+    };
+
+    const scheduleDeadline = () => {
+      if (settled || finishing) return;
+      if (timer) clearTimeout(timer);
+      const waitMs = Math.max(50, currentDeadlineMs - Date.now());
+      timer = setTimeout(() => {
+        if (settled || finishing) return;
+        const nowMs = Date.now();
+        const elapsedSec = Math.round((nowMs - startMs) / 1000);
+        const canExtend = unlimitedHardCap || elapsedSec < hardCapSec;
+
+        if (canExtend && shouldExtend) {
+          let decision = null;
+          try {
+            decision = shouldExtend({
+              elapsedSec,
+              deadlineSec: Math.round((currentDeadlineMs - startMs) / 1000),
+              hardCapSec: unlimitedHardCap ? 0 : hardCapSec,
+              extensionsCount,
+            });
+          } catch {
+            decision = null;
+          }
+          if (decision && decision.extend) {
+            extensionsCount += 1;
+            const nextMs = nowMs + stepSec * 1000;
+            currentDeadlineMs = unlimitedHardCap
+              ? nextMs
+              : Math.min(nextMs, startMs + hardCapSec * 1000);
+            scheduleDeadline();
+            return;
+          }
+        }
+
+        if (unlimitedHardCap) {
+          // 显式要求 max_timeout_sec: 0（不设硬上限）时，不强杀，继续按周期复查
+          currentDeadlineMs = nowMs + stepSec * 1000;
+          scheduleDeadline();
+          return;
+        }
+
+        timedOut = true;
+        const capLabel = Number.isFinite(hardCapSec) ? `${hardCapSec}s` : `${baseTimeoutSec}s`;
+        killAndFinalize(EXIT_TIMEOUT, `执行超时 (${capLabel})`);
+      }, waitMs);
+    };
+
+    scheduleDeadline();
+
+    if (onTick || shouldFinishEarly) {
+      poller = setInterval(() => {
+        if (settled || finishing) return;
+        const elapsedSec = Math.round((Date.now() - startMs) / 1000);
+        if (onTick) {
+          try {
+            onTick({ elapsedSec, pid: child.pid });
+          } catch {}
+        }
+        if (shouldFinishEarly) {
+          let decision = null;
+          try {
+            decision = shouldFinishEarly({ elapsedSec, pid: child.pid });
+          } catch {
+            decision = null;
+          }
+          if (decision && decision.finish) {
+            completedGracefullyAfterTurn = true;
+            killAndFinalize(0, decision.reason || null);
+          }
+        }
+      }, Math.max(50, pollIntervalMs));
+    }
 
     child.stdout.on('data', (chunk) => {
       if (logStream) logStream.write(chunk);
@@ -124,7 +242,11 @@ export function runCommandWithTimeout({
     });
 
     child.on('close', (code) => {
-      finalize(timedOut ? EXIT_TIMEOUT : (code ?? 1));
+      if (completedGracefullyAfterTurn) {
+        finalize(0);
+      } else {
+        finalize(timedOut ? EXIT_TIMEOUT : (code ?? 1));
+      }
     });
   });
 }

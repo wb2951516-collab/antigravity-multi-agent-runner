@@ -6,6 +6,7 @@ import { cmdReport } from '../src/commands/report.js';
 import { cmdMerge } from '../src/commands/merge.js';
 import { cmdDiscard } from '../src/commands/discard.js';
 import { cmdStatus } from '../src/commands/status.js';
+import { cmdWatch } from '../src/commands/watch.js';
 import { cmdDoctor } from '../src/commands/doctor.js';
 
 const USAGE = `amr (Antigravity Multi-agent Runner)
@@ -17,6 +18,7 @@ Usage:
   amr merge <id> [--force]
   amr discard <id> --yes
   amr status [--json]
+  amr watch <id> [--follow] [--json]
   amr doctor [--json]
 
 Exit codes:
@@ -51,6 +53,9 @@ function parseCliArgs(argv) {
       collectingDiffPaths = false;
     } else if (tok === '--yes') {
       options.yes = true;
+      collectingDiffPaths = false;
+    } else if (tok === '--follow' || tok === '-f') {
+      options.follow = true;
       collectingDiffPaths = false;
     } else if (tok === '--diff') {
       options.diff = true;
@@ -117,6 +122,9 @@ async function main() {
       break;
     case 'status':
       code = await cmdStatus(options);
+      break;
+    case 'watch':
+      code = await cmdWatch(positionals[0], options);
       break;
     case 'doctor':
       code = await cmdDoctor(options);

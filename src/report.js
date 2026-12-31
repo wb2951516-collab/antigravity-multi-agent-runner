@@ -1,4 +1,5 @@
 import { matchGlob, normalizePath } from './glob.js';
+import { formatTokensCompact } from './zcode_observer.js';
 
 export const DEFAULT_DIFF_MAX_BYTES = 8192;
 
@@ -17,6 +18,7 @@ export function renderReportMarkdown({
   session = { id: null, resumed: false, reason: '' },
   modelInfo = null,
   quota = null,
+  telemetry = null,
 }) {
   const lines = [];
   lines.push(`# amr report: ${taskId}`);
@@ -98,6 +100,38 @@ export function renderReportMarkdown({
     lines.push('```text');
     lines.push(testFailureTail);
     lines.push('```');
+  }
+
+  if (telemetry) {
+    const tParts = [
+      `phase=${telemetry.phase || 'unknown'}`,
+      `iter=${telemetry.iteration ?? 0}`,
+      `calls=${telemetry.modelCallsCompleted ?? 0}`,
+      `max_call=${telemetry.maxModelCallSec ?? 0}s`,
+      `tools=${telemetry.toolCallCount ?? 0}`,
+    ];
+    if (telemetry.totalTokens > 0) {
+      tParts.push(`tokens=${formatTokensCompact(telemetry.totalTokens)}`);
+    }
+    if (telemetry.totalReasoningChars > 0) {
+      tParts.push(`reasoning=${telemetry.totalReasoningChars} chars`);
+    }
+    if (telemetry.extensionsCount > 0) {
+      tParts.push(`extensions=${telemetry.extensionsCount}`);
+    }
+    if (telemetry.completedGracefullyAfterTurn) {
+      tParts.push('auto_closed=turn.completed');
+    } else if (telemetry.turnCompleted) {
+      tParts.push('turn.completed=yes');
+    }
+    if (telemetry.usedBackgroundBash) {
+      tParts.push('bg_bash=yes');
+    }
+    if (telemetry.activeToolName) {
+      tParts.push(`stuck_tool=${telemetry.activeToolName}`);
+    }
+    lines.push('EXECUTION TIMELINE:');
+    lines.push(`  ${tParts.join(' | ')}`);
   }
 
   lines.push('EXECUTOR FINAL REPLY (tail <= 600 chars):');

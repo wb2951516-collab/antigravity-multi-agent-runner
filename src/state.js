@@ -29,6 +29,8 @@ export function getTaskPaths(repoRoot, taskId) {
     runJsonPath: path.join(dir, 'run.json'),
     reportPath: path.join(dir, 'report.md'),
     rawLogPath: path.join(dir, 'raw.log'),
+    progressPath: path.join(dir, 'progress.json'),
+    timelinePath: path.join(dir, 'timeline.log'),
     attemptsDir: path.join(dir, 'attempts'),
     discardedPatchPath: path.join(dir, 'discarded.patch'),
   };
@@ -40,6 +42,8 @@ export function getAttemptPaths(repoRoot, taskId, attemptNumber) {
     dir,
     reportPath: path.join(dir, 'report.md'),
     rawLogPath: path.join(dir, 'raw.log'),
+    progressPath: path.join(dir, 'progress.json'),
+    timelinePath: path.join(dir, 'timeline.log'),
   };
 }
 

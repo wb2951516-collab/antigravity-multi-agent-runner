@@ -89,6 +89,9 @@ export function evaluateGuardrails({
   timedOut = false,
   durationSec = 0,
   timeoutSec = 1800,
+  maxTimeoutSec = null,
+  extensionsCount = 0,
+  completedGracefullyAfterTurn = false,
   testSpec = { command: null, exemptReason: null },
   testResult = null,
   expectedModel = null,
@@ -97,6 +100,14 @@ export function evaluateGuardrails({
 }) {
   const scope = checkScope(changedFiles, allowedPaths, ignoredArtifacts);
   const quotaExhausted = Boolean(quota?.isQuotaExhausted);
+
+  const timeoutTags = [];
+  if (extensionsCount > 0) timeoutTags.push(`extended x${extensionsCount}`);
+  if (maxTimeoutSec === 0) timeoutTags.push('no hard cap');
+  if (completedGracefullyAfterTurn) timeoutTags.push('auto-closed after turn.completed');
+  const timeoutTagStr = timeoutTags.length > 0 ? ` (${timeoutTags.join(', ')})` : '';
+  const hardCapDisplay =
+    maxTimeoutSec && maxTimeoutSec > timeoutSec ? `${maxTimeoutSec}s` : `${timeoutSec}s`;
 
   const checks = {
     scope: scope.pass
@@ -108,12 +119,15 @@ export function evaluateGuardrails({
         ? { status: 'WARN', detail: `${mainRepo.workspaceWarnings.length} workspace file change(s)` }
         : { status: 'PASS', detail: 'clean' },
     timeout: timedOut
-      ? { status: 'FAIL', detail: `timed out at ${timeoutSec}s` }
-      : { status: 'PASS', detail: `${durationSec}s / ${timeoutSec}s` },
+      ? { status: 'FAIL', detail: `timed out at ${hardCapDisplay}${timeoutTagStr}` }
+      : { status: 'PASS', detail: `${durationSec}s / ${timeoutSec}s${timeoutTagStr}` },
     executor: quotaExhausted
       ? { status: 'QUOTA', detail: `quota exhausted (exit=${executorExitCode})` }
       : executorExitCode === 0
-        ? { status: 'PASS', detail: 'exit=0' }
+        ? {
+            status: 'PASS',
+            detail: completedGracefullyAfterTurn ? 'exit=0 (recovered after turn.completed)' : 'exit=0',
+          }
         : { status: 'FAIL', detail: `exit=${executorExitCode}` },
     test: null,
   };

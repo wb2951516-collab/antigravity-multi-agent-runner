@@ -25,9 +25,11 @@ import {
   prepareZCodeModelOverride,
   resolveBasePersonalConfigPath,
 } from './zcode.js';
+import { ZCodeObserver, formatDurationCompact } from './zcode_observer.js';
 
 export function buildShortPrompt(feedbackIndex = 0) {
-  const base = '阅读 .amr/TASK_SPEC.md 并严格执行；只修改 allowed_paths 内的文件；不要提交。';
+  const base =
+    '阅读 .amr/TASK_SPEC.md 并严格执行；只修改 allowed_paths 内的文件；不要提交；不要启动不会自行退出的后台常驻进程。';
   if (feedbackIndex > 0) {
     return `${base}阅读 .amr/FEEDBACK-${feedbackIndex}.md 并修正。`;
   }
@@ -88,6 +90,46 @@ export async function executeAttempt({
     }
   }
 
+  // 解析硬超时上限：任务书 > 配置 > ZCode 默认 0（不设硬上限，等其跑完再介入）/ 其他 CLI 沿用 timeout_sec
+  const resolvedMaxTimeoutSec =
+    spec.max_timeout_sec !== null && spec.max_timeout_sec !== undefined
+      ? spec.max_timeout_sec
+      : invocation.maxTimeoutSec !== null && invocation.maxTimeoutSec !== undefined
+        ? invocation.maxTimeoutSec
+        : invocation.cliName === 'zcode'
+          ? 0
+          : spec.timeout_sec;
+
+  // 为 ZCode 挂载实时日志观测器（打破 --json 全缓冲黑盒 + 支持 turn.completed 自动收口）
+  let observer = null;
+  let lastHeartbeatMs = Date.now();
+  const quietProgress = process.env.AMR_QUIET_PROGRESS === '1';
+  if (invocation.cliName === 'zcode') {
+    observer = new ZCodeObserver({
+      worktreePath: runState.worktreePath,
+      progressPath: taskPaths.progressPath,
+      timelinePath: taskPaths.timelinePath,
+      sessionIdHint: invocation.resumed ? sessionIdForResume : null,
+      getChangedFilesCount: () => {
+        try {
+          return getWorktreeChangedFiles(runState.worktreePath, runState.baseSha).length;
+        } catch {
+          return 0;
+        }
+      },
+      onEventLine: (line) => {
+        if (!quietProgress) {
+          process.stderr.write(`${line}\n`);
+        }
+      },
+    });
+    const capNote =
+      resolvedMaxTimeoutSec === 0
+        ? `软观察点 ${spec.timeout_sec}s，max_timeout_sec=0（不设硬上限，等待模型自然完成）`
+        : `软观察点 ${spec.timeout_sec}s，硬上限 ${resolvedMaxTimeoutSec}s`;
+    observer.recordNote(`启动执行端 ${executorName} (${capNote})`);
+  }
+
   // 执行无头 CLI
   let execRes;
   try {
@@ -97,10 +139,68 @@ export async function executeAttempt({
       cwd: runState.worktreePath,
       env: execEnv,
       timeoutSec: spec.timeout_sec,
+      maxTimeoutSec: resolvedMaxTimeoutSec,
+      softExtendSec: 300,
+      pollIntervalMs: 2000,
       logFile: attemptPaths.rawLogPath,
+      onTick: observer
+        ? () => {
+            const nowMs = Date.now();
+            const snap = observer.poll(nowMs);
+            // 长思考期间每 120 秒输出一次轻量心跳，确认进程仍在推进
+            if (snap.phase === 'thinking' && nowMs - lastHeartbeatMs >= 120_000) {
+              lastHeartbeatMs = nowMs;
+              observer.recordNote(
+                `心跳: iter=${snap.iteration} 深度思考中 (本轮已 ${formatDurationCompact(snap.currentCallElapsedSec)}，已改 ${snap.changedFilesCount} 个文件)`,
+                nowMs
+              );
+            }
+          }
+        : null,
+      shouldExtend: observer
+        ? ({ elapsedSec }) => {
+            const nowMs = Date.now();
+            const snap = observer.poll(nowMs);
+            if (resolvedMaxTimeoutSec === 0) {
+              const reason = `已运行 ${formatDurationCompact(elapsedSec)}，当前阶段=${snap.phase} (iter=${snap.iteration})，max_timeout_sec=0 继续等待完成`;
+              observer.recordExtension(reason, nowMs);
+              return { extend: true, reason };
+            }
+            if (observer.isActive(nowMs)) {
+              const reason = `当前仍活跃 (${snap.phase}, iter=${snap.iteration})，自动顺延`;
+              observer.recordExtension(reason, nowMs);
+              return { extend: true, reason };
+            }
+            return { extend: false };
+          }
+        : null,
+      shouldFinishEarly: observer
+        ? () => {
+            const nowMs = Date.now();
+            observer.poll(nowMs);
+            if (observer.isTurnCompletedStuck(nowMs, 15_000)) {
+              const reason = 'ZCode 已完成 turn.completed，但进程滞留超 15 秒（疑似后台子进程未释放），自动回收并继续验收';
+              observer.recordNote(reason, nowMs);
+              return { finish: true, reason };
+            }
+            return { finish: false };
+          }
+        : null,
     });
   } finally {
     cleanupZCodeOverride();
+  }
+
+  // 做最后一次观测采样并归档 progress.json / timeline.log
+  let observerSummary = null;
+  if (observer) {
+    observerSummary = observer.poll(Date.now());
+    if (fs.existsSync(taskPaths.progressPath)) {
+      fs.copyFileSync(taskPaths.progressPath, attemptPaths.progressPath);
+    }
+    if (fs.existsSync(taskPaths.timelinePath)) {
+      fs.copyFileSync(taskPaths.timelinePath, attemptPaths.timelinePath);
+    }
   }
 
   // 复制最新 raw.log 到顶层
@@ -108,23 +208,42 @@ export async function executeAttempt({
     fs.copyFileSync(attemptPaths.rawLogPath, taskPaths.rawLogPath);
   }
 
-  // 解析输出：session id + traceId + 最终回复
+  // 解析输出：session id + traceId + 最终回复（若 stdout 因超时/自动收口为空，从观测器自动回填）
   const parsed = parseExecutorOutput(execRes.stdout, invocation.cliCfg, execRes.stderr);
   const effectiveSessionId =
-    parsed.sessionId || (!forceNewSessionReason && sessionIdForResume ? sessionIdForResume : null);
+    parsed.sessionId ||
+    observerSummary?.sessionId ||
+    (!forceNewSessionReason && sessionIdForResume ? sessionIdForResume : null);
+  const effectiveTraceId = parsed.traceId || observerSummary?.traceId || null;
 
   // ZCode 实际命中模型回查（防静默 fallback 烧错额度池）
   let actualModel = null;
-  let zcodeTraceError = '';
-  if (invocation.cliName === 'zcode' && (parsed.traceId || effectiveSessionId)) {
-    const route = inspectZCodeActualRoute({
-      traceId: parsed.traceId,
-      sessionId: effectiveSessionId,
-    });
-    if (route.providerId && route.modelId) {
-      actualModel = { providerId: route.providerId, modelId: route.modelId };
+  let zcodeTraceError = observerSummary?.errorText || '';
+  if (invocation.cliName === 'zcode') {
+    if (observerSummary?.providerId && observerSummary?.modelId) {
+      actualModel = {
+        providerId: observerSummary.providerId,
+        modelId: observerSummary.modelId,
+      };
     }
-    zcodeTraceError = route.errorText || '';
+    if ((!actualModel || !zcodeTraceError) && (effectiveTraceId || effectiveSessionId)) {
+      const route = inspectZCodeActualRoute({
+        traceId: effectiveTraceId,
+        sessionId: effectiveSessionId,
+      });
+      if (!actualModel && route.providerId && route.modelId) {
+        actualModel = { providerId: route.providerId, modelId: route.modelId };
+      }
+      if (!zcodeTraceError && route.errorText) {
+        zcodeTraceError = route.errorText;
+      }
+    }
+  }
+
+  let effectiveFinalReply = parsed.finalReply;
+  if (!effectiveFinalReply && execRes.completedGracefullyAfterTurn) {
+    effectiveFinalReply =
+      '(ZCode 已完成 turn.completed，但因残留子进程滞留被 amr 自动回收；stdout 未刷新，请结合 CHANGED、EXECUTION TIMELINE 与测试结果审核)';
   }
 
   // 额度耗尽 / 限流确定性检测
@@ -185,6 +304,9 @@ export async function executeAttempt({
     timedOut: execRes.timedOut,
     durationSec: execRes.durationSec,
     timeoutSec: spec.timeout_sec,
+    maxTimeoutSec: resolvedMaxTimeoutSec,
+    extensionsCount: execRes.extensionsCount || 0,
+    completedGracefullyAfterTurn: Boolean(execRes.completedGracefullyAfterTurn),
     testSpec: spec.test,
     testResult,
     expectedModel,
@@ -203,6 +325,24 @@ export async function executeAttempt({
 
   const modelInfo = expectedModel || actualModel ? { expected: expectedModel, actual: actualModel } : null;
 
+  const telemetry = observerSummary
+    ? {
+        phase: observerSummary.phase,
+        iteration: observerSummary.iteration,
+        modelCallsStarted: observerSummary.modelCallsStarted,
+        modelCallsCompleted: observerSummary.modelCallsCompleted,
+        maxModelCallSec: observerSummary.maxModelCallSec,
+        toolCallCount: observerSummary.toolCallCount,
+        activeToolName: observerSummary.activeToolName,
+        totalTokens: observerSummary.totalTokens,
+        totalReasoningChars: observerSummary.totalReasoningChars,
+        usedBackgroundBash: observerSummary.usedBackgroundBash,
+        turnCompleted: observerSummary.turnCompleted,
+        extensionsCount: execRes.extensionsCount || 0,
+        completedGracefullyAfterTurn: Boolean(execRes.completedGracefullyAfterTurn),
+      }
+    : null;
+
   const reportData = {
     taskId: spec.id,
     executor: executorName,
@@ -216,10 +356,11 @@ export async function executeAttempt({
     workspaceWarnings: guardrails.workspaceWarnings,
     diffStat,
     testFailureTail: guardrails.testFailureTail,
-    finalReply: parsed.finalReply,
+    finalReply: effectiveFinalReply,
     session: sessionInfo,
     modelInfo,
     quota: quota.isQuotaExhausted ? quota : null,
+    telemetry,
   };
 
   const reportMd = renderReportMarkdown(reportData);
@@ -235,6 +376,8 @@ export async function executeAttempt({
     finishedAt: new Date().toISOString(),
     exitCode: execRes.exitCode,
     timedOut: execRes.timedOut,
+    completedGracefullyAfterTurn: Boolean(execRes.completedGracefullyAfterTurn),
+    extensionsCount: execRes.extensionsCount || 0,
     quotaPaused: isQuotaPaused,
     durationSec: execRes.durationSec,
     testExitCode: testResult ? testResult.exitCode : null,
@@ -247,6 +390,7 @@ export async function executeAttempt({
     session: sessionInfo,
     modelInfo,
     quota: quota.isQuotaExhausted ? quota : null,
+    telemetry,
     mainRepoSnapshot: {
       beforeRefs,
       afterRefs,

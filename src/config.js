@@ -70,11 +70,17 @@ export function loadConfig({ repoRoot = null, globalConfigPath = null } = {}) {
 
   const maxRetries = repoCfg.max_retries ?? globalCfg.max_retries ?? DEFAULT_MAX_RETRIES;
   const diffExclude = repoCfg.diff_exclude ?? globalCfg.diff_exclude ?? DEFAULT_DIFF_EXCLUDE;
+  const rawMaxTimeout = repoCfg.max_timeout_sec ?? globalCfg.max_timeout_sec ?? null;
+  const maxTimeoutSec =
+    typeof rawMaxTimeout === 'number' && Number.isInteger(rawMaxTimeout) && rawMaxTimeout >= 0
+      ? rawMaxTimeout
+      : null;
 
   return {
     clis,
     executors,
     max_retries: Number.isInteger(maxRetries) && maxRetries > 0 ? maxRetries : DEFAULT_MAX_RETRIES,
+    max_timeout_sec: maxTimeoutSec,
     diff_exclude: Array.isArray(diffExclude) ? diffExclude : DEFAULT_DIFF_EXCLUDE,
     sources: {
       global: fs.existsSync(gPath) ? gPath : null,
@@ -150,6 +156,13 @@ export function buildExecutorInvocation(
   const env = { ...(cliCfg.env || {}), ...(execCfg.env || {}) };
   const ignoredArtifacts = Array.isArray(cliCfg.ignored_artifacts) ? cliCfg.ignored_artifacts : [];
 
+  const execMaxTimeout =
+    typeof execCfg.max_timeout_sec === 'number' &&
+    Number.isInteger(execCfg.max_timeout_sec) &&
+    execCfg.max_timeout_sec >= 0
+      ? execCfg.max_timeout_sec
+      : (config.max_timeout_sec ?? null);
+
   return {
     cmd,
     args,
@@ -162,5 +175,6 @@ export function buildExecutorInvocation(
     ignoredArtifacts,
     zcodeModel: execCfg.zcode_model || null,
     onQuotaFallback: execCfg.on_quota_fallback || null,
+    maxTimeoutSec: execMaxTimeout,
   };
 }

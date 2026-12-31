@@ -2,7 +2,7 @@ import YAML from 'yaml';
 import { AmrError, EXIT_VALIDATION } from './errors.js';
 import { isOverbroadPattern, isUnsafePattern, normalizePath } from './glob.js';
 
-const KNOWN_FIELDS = new Set(['id', 'executor', 'allowed_paths', 'test', 'timeout_sec']);
+const KNOWN_FIELDS = new Set(['id', 'executor', 'allowed_paths', 'test', 'timeout_sec', 'max_timeout_sec']);
 const ID_REGEX = /^[a-z0-9._-]+$/;
 
 function failValidation(field, reason, fix) {
@@ -143,7 +143,7 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
     }
   }
 
-  // timeout_sec（可选，默认 1800）
+  // timeout_sec（可选，默认 1800；存在活跃监测时作为软观察阈值）
   let timeoutSec = 1800;
   if (data.timeout_sec !== undefined && data.timeout_sec !== null) {
     if (typeof data.timeout_sec !== 'number' || !Number.isInteger(data.timeout_sec) || data.timeout_sec <= 0) {
@@ -154,6 +154,26 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
       );
     }
     timeoutSec = data.timeout_sec;
+  }
+
+  // max_timeout_sec（可选：0 表示不设硬上限，完全等模型自己跑完；正整数必须 >= timeout_sec；省略则由配置/默认决定）
+  let maxTimeoutSec = null;
+  if (data.max_timeout_sec !== undefined && data.max_timeout_sec !== null) {
+    if (typeof data.max_timeout_sec !== 'number' || !Number.isInteger(data.max_timeout_sec) || data.max_timeout_sec < 0) {
+      failValidation(
+        'max_timeout_sec',
+        `max_timeout_sec 必须是非负整数（0 表示不设硬上限，当前值: ${JSON.stringify(data.max_timeout_sec)}）`,
+        '设置为 0（不设硬上限）或 >= timeout_sec 的正整数秒数'
+      );
+    }
+    if (data.max_timeout_sec > 0 && data.max_timeout_sec < timeoutSec) {
+      failValidation(
+        'max_timeout_sec',
+        `max_timeout_sec (${data.max_timeout_sec}) 不能小于 timeout_sec (${timeoutSec})`,
+        '设为 0（不设硬上限）或大于等于 timeout_sec 的整数'
+      );
+    }
+    maxTimeoutSec = data.max_timeout_sec;
   }
 
   // 正文不能为空
@@ -167,6 +187,7 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
     allowed_paths: normalizedPaths,
     test: testSpec,
     timeout_sec: timeoutSec,
+    max_timeout_sec: maxTimeoutSec,
     body: body.trim(),
     raw: markdown,
   };
