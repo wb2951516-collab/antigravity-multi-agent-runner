@@ -70,6 +70,9 @@ export async function cmdWatch(taskId, options = {}, cwd = process.cwd()) {
   if (runState.status === 'PASS_RECOVERED') {
     header.push('RECOVERY NOTICE: 进程曾异常结束但结果通过测试，合并前请重点审核完整 diff。');
   }
+  if (progress?.observerBlind) {
+    header.push(`OBSERVER_BLIND: ${progress.observerBlindReason || '未匹配到 ZCode 日志事件'}（已退回只等不杀）`);
+  }
   header.push(
     `SESSION: ${progress?.sessionId || runState.sessionId || '(pending)'} | MODEL: ${
       progress?.providerId && progress?.modelId ? `${progress.providerId}/${progress.modelId}` : '(pending)'

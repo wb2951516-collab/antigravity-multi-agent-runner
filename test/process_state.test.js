@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runCommandWithTimeout } from '../src/process.js';
+import { runCommandWithTimeout, runShellTest } from '../src/process.js';
 import {
   acquireMergeLock,
   releaseMergeLock,
@@ -50,6 +50,18 @@ test('runCommandWithTimeout kills process tree on timeout and returns 124', asyn
     assert.equal(res.timedOut, true);
     assert.equal(res.exitCode, EXIT_TIMEOUT);
     assert.ok(res.durationSec < 10);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runShellTest enforces minimum timeout floor so short executor timeouts do not kill pwsh test startup', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amr-shell-test-floor-'));
+  try {
+    const res = await runShellTest('node -e "setTimeout(() => console.log(\'shell-ok\'), 1200)"', dir, 1);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.timedOut, false);
+    assert.match(res.stdout, /shell-ok/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

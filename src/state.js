@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { AmrError, EXIT_VALIDATION } from './errors.js';
 import { getGitCommonDir } from './git.js';
@@ -166,4 +167,25 @@ export function readMergeLog(repoRoot) {
     } catch {}
   }
   return entries;
+}
+
+export function getDefaultFingerprintPath() {
+  return process.env.AMR_FINGERPRINT_PATH || path.join(os.homedir(), '.amr', 'zcode-fingerprint.json');
+}
+
+export function readVerifiedZCodeFingerprint(filePath = getDefaultFingerprintPath()) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.sha256 !== 'string') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeVerifiedZCodeFingerprint(record, filePath = getDefaultFingerprintPath()) {
+  if (!filePath || !record || typeof record.sha256 !== 'string') return;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
 }

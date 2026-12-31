@@ -251,19 +251,22 @@ export function runCommandWithTimeout({
   });
 }
 
-export function runShellTest(testCommand, cwd, timeoutSec) {
+export const MIN_TEST_TIMEOUT_SEC = 30;
+
+export function runShellTest(testCommand, cwd, timeoutSec, { minTimeoutSec = MIN_TEST_TIMEOUT_SEC } = {}) {
+  const effectiveTimeoutSec = Math.max(minTimeoutSec, Number(timeoutSec) || 0);
   if (process.platform === 'win32') {
     return runCommandWithTimeout({
       cmd: 'pwsh',
       args: ['-NoProfile', '-Command', testCommand],
       cwd,
-      timeoutSec,
+      timeoutSec: effectiveTimeoutSec,
     });
   }
   return runCommandWithTimeout({
     cmd: 'sh',
     args: ['-c', testCommand],
     cwd,
-    timeoutSec,
+    timeoutSec: effectiveTimeoutSec,
   });
 }

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runCommandWithTimeout } from './process.js';
 
 export function resolveBasePersonalConfigPath(env = {}) {
   if (env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) {
@@ -182,4 +183,115 @@ export function checkZCodeAccountCredentialReady({ providerId, env = {} }) {
       reason: `读取凭证文件失败 (${credPath}): ${err.message}`,
     };
   }
+}
+
+export function resolveZCodeEntryPath(cmdArray) {
+  if (!Array.isArray(cmdArray) || cmdArray.length === 0) return null;
+  const parts = cmdArray.map((p) => String(p));
+  const firstBase = path.basename(parts[0]).toLowerCase();
+  const isNodeRunner = firstBase === 'node' || firstBase === 'node.exe';
+
+  const candidates = isNodeRunner ? parts.slice(1) : parts;
+  for (const cand of candidates) {
+    if (!cand || cand.startsWith('-')) continue;
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      return cand;
+    }
+  }
+  if (!isNodeRunner && fs.existsSync(parts[0]) && fs.statSync(parts[0]).isFile()) {
+    return parts[0];
+  }
+  return null;
+}
+
+export function computeFileSha256(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const buf = fs.readFileSync(filePath);
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+export function extractCliVersion(text) {
+  const cleaned = String(text ?? '').trim();
+  if (!cleaned) return null;
+  const m = cleaned.match(/\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\b/);
+  if (m) return m[1];
+  return cleaned.split(/\r?\n/)[0].trim().slice(0, 80) || null;
+}
+
+export async function collectZCodeFingerprint({ cmdArray, env = {}, cwd = process.cwd() } = {}) {
+  const entryPath = resolveZCodeEntryPath(cmdArray);
+  const sha256 = entryPath ? computeFileSha256(entryPath) : null;
+
+  let cliVersion = null;
+  if (Array.isArray(cmdArray) && cmdArray.length > 0) {
+    const [cmd, ...prefixArgs] = cmdArray.map(String);
+    try {
+      const res = await runCommandWithTimeout({
+        cmd,
+        args: [...prefixArgs, '--version'],
+        cwd,
+        env,
+        timeoutSec: 10,
+      });
+      if (!res.timedOut) {
+        cliVersion = extractCliVersion(`${res.stdout}\n${res.stderr}`);
+      }
+    } catch {
+      cliVersion = null;
+    }
+  }
+
+  return { entryPath, sha256, cliVersion };
+}
+
+export function compareZCodeFingerprint(current, verifiedBaseline) {
+  if (!current || !current.sha256) {
+    return {
+      status: 'WARN',
+      changed: false,
+      missingBaseline: false,
+      reason: '无法计算 ZCode 入口文件的 sha256 指纹',
+      current: current || null,
+      baseline: verifiedBaseline || null,
+    };
+  }
+
+  const curShort = current.sha256.slice(0, 12);
+  const verLabel = current.cliVersion || 'unknown';
+
+  if (!verifiedBaseline || !verifiedBaseline.sha256) {
+    return {
+      status: 'WARN',
+      changed: false,
+      missingBaseline: true,
+      reason: `尚未记录已验证的 ZCode 指纹（当前 sha256=${curShort}, version=${verLabel}），建议跑一次小任务实测确认观测器可用`,
+      current,
+      baseline: null,
+    };
+  }
+
+  if (current.sha256 !== verifiedBaseline.sha256) {
+    const oldShort = verifiedBaseline.sha256.slice(0, 12);
+    return {
+      status: 'WARN',
+      changed: true,
+      missingBaseline: false,
+      reason: `检测到 ZCode 文件指纹变化（已验证 ${oldShort} -> 当前 ${curShort}, version=${verLabel}），内部日志格式未验证，建议跑一次小任务实测`,
+      current,
+      baseline: verifiedBaseline,
+    };
+  }
+
+  return {
+    status: 'OK',
+    changed: false,
+    missingBaseline: false,
+    reason: `指纹已验证（sha256=${curShort}, version=${verLabel}, verifiedAt=${verifiedBaseline.verifiedAt || 'unknown'}）`,
+    current,
+    baseline: verifiedBaseline,
+  };
 }

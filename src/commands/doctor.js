@@ -4,7 +4,12 @@ import { EXIT_ERROR, EXIT_OK } from '../errors.js';
 import { loadConfig } from '../config.js';
 import { getRepoRoot } from '../git.js';
 import { runCommandWithTimeout } from '../process.js';
-import { checkZCodeAccountCredentialReady } from '../zcode.js';
+import { readVerifiedZCodeFingerprint } from '../state.js';
+import {
+  checkZCodeAccountCredentialReady,
+  collectZCodeFingerprint,
+  compareZCodeFingerprint,
+} from '../zcode.js';
 
 function collectExpectedFlags(cliName, cliCfg, executors) {
   if (Array.isArray(cliCfg.contract_flags)) {
@@ -113,6 +118,17 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
     const ok = errors.length === 0;
     if (!ok) allOk = false;
 
+    let fingerprint = null;
+    if (cliName === 'zcode' && ok) {
+      const currentFp = await collectZCodeFingerprint({
+        cmdArray: cliCfg.cmd,
+        env: cliCfg.env || {},
+        cwd: repoRoot || cwd,
+      });
+      const verifiedBaseline = readVerifiedZCodeFingerprint();
+      fingerprint = compareZCodeFingerprint(currentFp, verifiedBaseline);
+    }
+
     cliResults[cliName] = {
       ok,
       cmd: cliCfg.cmd,
@@ -121,6 +137,7 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
       checkedFlags: expectedFlags,
       missingFlags,
       errors,
+      ...(fingerprint ? { fingerprint } : {}),
     };
   }
 
@@ -201,6 +218,13 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
       );
       for (const err of res.errors || []) {
         lines.push(`       ERROR: ${err}`);
+      }
+      if (res.fingerprint) {
+        if (res.fingerprint.status === 'OK') {
+          lines.push(`       fingerprint: OK (${res.fingerprint.reason})`);
+        } else {
+          lines.push(`       WARN: ${res.fingerprint.reason}`);
+        }
       }
     }
     process.stdout.write(`${lines.join('\n')}\n`);

@@ -33,7 +33,9 @@ export function formatTokensCompact(tokens) {
 export function formatProgressBrief(progress) {
   if (!progress) return '-';
   const parts = [];
-  if (progress.phase) {
+  if (progress.observerBlind) {
+    parts.push('OBSERVER_BLIND');
+  } else if (progress.phase) {
     let phaseLabel = progress.phase;
     if (progress.phase === 'thinking' && progress.currentCallElapsedSec > 0) {
       phaseLabel = `thinking ${formatDurationCompact(progress.currentCallElapsedSec)}`;
@@ -88,6 +90,7 @@ export class ZCodeObserver {
     timelinePath = null,
     sessionIdHint = null,
     startMs = Date.now(),
+    bindTimeoutMs = 60_000,
     getChangedFilesCount = null,
     onEventLine = null,
   }) {
@@ -97,11 +100,13 @@ export class ZCodeObserver {
     this.progressPath = progressPath;
     this.timelinePath = timelinePath;
     this.startMs = startMs;
+    this.bindTimeoutMs = Number.isFinite(bindTimeoutMs) && bindTimeoutMs > 0 ? bindTimeoutMs : 60_000;
     this.getChangedFilesCount = getChangedFilesCount;
     this.onEventLine = onEventLine;
 
     this.fileOffsets = new Map();
     this.fileRemainders = new Map();
+    this._observedUnmatchedLines = 0;
 
     // 初始化当前已存在日志文件的读取位置到文件末尾（避免全量扫历史日志）
     for (const f of getCandidateLogFilesForTime(this.logDir, this.startMs)) {
@@ -117,6 +122,9 @@ export class ZCodeObserver {
       providerId: null,
       modelId: null,
       phase: 'starting',
+      matchedEventCount: 0,
+      observerBlind: false,
+      observerBlindReason: null,
       iteration: 0,
       modelCallsStarted: 0,
       modelCallsCompleted: 0,
@@ -185,6 +193,28 @@ export class ZCodeObserver {
     const files = getCandidateLogFilesForTime(this.logDir, nowMs);
     for (const file of files) {
       this._readFileIncrement(file, nowMs);
+    }
+
+    // 观测自检：启动超过 bindTimeoutMs 仍未匹配到本次任务的任何 ZCode 事件 -> OBSERVER_BLIND（退回只等不杀）
+    if (
+      !this.state.observerBlind &&
+      this.state.matchedEventCount === 0 &&
+      nowMs - this.startMs >= this.bindTimeoutMs
+    ) {
+      const waitSec = Math.max(1, Math.round(this.bindTimeoutMs / 1000));
+      let reason;
+      if (!this.logDir || !fs.existsSync(this.logDir)) {
+        reason = `日志目录不存在 (${this.logDir || '(empty)'})，启动 ${waitSec}s 内未匹配到会话`;
+      } else if (this._observedUnmatchedLines > 0) {
+        reason = `启动 ${waitSec}s 内读到 ${this._observedUnmatchedLines} 条日志但均无法匹配当前任务会话（ZCode 内部日志格式可能已变更）`;
+      } else {
+        reason = `启动 ${waitSec}s 内未发现当前任务的 ZCode 日志事件`;
+      }
+      this.state.observerBlind = true;
+      this.state.observerBlindReason = reason;
+      this.state.phase = 'observer_blind';
+      this.state.lastEventName = 'observer_blind';
+      this._emitLine(`警告: OBSERVER_BLIND — ${reason}；已退回只等不杀模式`, nowMs);
     }
 
     if (this.getChangedFilesCount && nowMs - this.state.lastFilesCheckMs >= 10000) {
@@ -276,24 +306,34 @@ export class ZCodeObserver {
         this.state.phase = 'starting';
         this.state.lastEventAtMs = validTsMs;
         this.state.lastEventName = ev;
+        this._markMatchedEvent(validTsMs);
         this._emitLine(`已绑定 ZCode 会话: ${this.state.sessionId}`, validTsMs);
+      } else {
+        this._observedUnmatchedLines += 1;
       }
       if (!this.state.sessionId) return;
     }
 
     // 2. 严格按 sessionId 过滤，彻底隔离并发任务与桌面端
     if (obj.sessionId && String(obj.sessionId) !== this.state.sessionId) {
+      this._observedUnmatchedLines += 1;
       return;
     }
     if (!obj.sessionId) {
       if (!this.state.traceId || String(obj.traceId || '') !== this.state.traceId) {
+        this._observedUnmatchedLines += 1;
         return;
       }
+    }
+    if (!ev) {
+      this._observedUnmatchedLines += 1;
+      return;
     }
     if (!this.state.traceId && obj.traceId) {
       this.state.traceId = String(obj.traceId);
     }
 
+    this._markMatchedEvent(validTsMs);
     this.state.lastEventAtMs = validTsMs;
     this.state.lastEventName = ev;
 
@@ -433,12 +473,27 @@ export class ZCodeObserver {
     }
   }
 
+  _markMatchedEvent(tsMs) {
+    this.state.matchedEventCount += 1;
+    if (this.state.observerBlind) {
+      this.state.observerBlind = false;
+      this.state.observerBlindReason = null;
+      if (this.state.phase === 'observer_blind') {
+        this.state.phase = 'running';
+      }
+      this._emitLine('观测已恢复：重新匹配到 ZCode 会话事件', tsMs);
+    }
+  }
+
   isTurnCompletedStuck(nowMs = Date.now(), graceMs = 15000) {
+    if (this.state.observerBlind) return false;
     if (!this.state.turnCompleted || !this.state.turnCompletedAtMs) return false;
     return nowMs - this.state.turnCompletedAtMs >= graceMs;
   }
 
   isActive(nowMs = Date.now()) {
+    // 观测失明时退回“只等不杀”，绝不因观测盲区在软超时处误杀进程
+    if (this.state.observerBlind) return true;
     // 只要已绑定会话且未完成、未出现致命错误，就认为处于活跃执行中
     // 注意：GLM-5.4 单轮 reasoning 可能长达 10~15 分钟且期间无新日志行，必须判定为活跃
     if (this.state.turnCompleted) return true;
@@ -446,8 +501,8 @@ export class ZCodeObserver {
     if (this.state.sessionId) {
       return ['starting', 'thinking', 'generating', 'tool_running', 'running'].includes(this.state.phase);
     }
-    // 启动初期（尚未绑定 session）给足 120s 启动宽限
-    return nowMs - this.startMs < 120_000;
+    // 启动初期（尚未绑定 session）在 bindTimeoutMs 窗口内视为活跃
+    return nowMs - this.startMs < this.bindTimeoutMs;
   }
 
   getSummary(nowMs = Date.now()) {
@@ -465,6 +520,9 @@ export class ZCodeObserver {
       providerId: this.state.providerId,
       modelId: this.state.modelId,
       phase: this.state.phase,
+      matchedEventCount: this.state.matchedEventCount,
+      observerBlind: this.state.observerBlind,
+      observerBlindReason: this.state.observerBlindReason,
       iteration: this.state.iteration,
       modelCallsStarted: this.state.modelCallsStarted,
       modelCallsCompleted: this.state.modelCallsCompleted,

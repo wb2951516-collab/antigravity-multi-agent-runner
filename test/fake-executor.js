@@ -5,6 +5,11 @@ import { execFileSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 
+if (args.includes('--version') || args.includes('-v')) {
+  console.log(process.env.FAKE_VERSION || 'zcode 0.18.4');
+  process.exit(0);
+}
+
 if (args.includes('--help') || args.includes('-h')) {
   const mode = process.env.FAKE_HELP_MODE || 'ok';
   if (mode === 'missing-flag') {
@@ -214,6 +219,44 @@ if (scenario === 'timeout') {
   fs.mkdirSync(path.join(cwd, 'docs'), { recursive: true });
   fs.writeFileSync(path.join(cwd, 'docs', 'guide.md'), '# Partial doc\n', 'utf8');
   setTimeout(() => {}, 60000);
+} else if (scenario === 'slow-ok') {
+  // 耗时 1.3s 超过 1s 软超时后自然完成（用于测试 OBSERVER_BLIND 退回只等不杀）
+  setTimeout(() => {
+    fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export function login(u) { return `ok:${u}`; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(cwd, 'tests', 'auth', 'login.test.js'),
+      "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+      'utf8'
+    );
+    console.log(JSON.stringify({ sessionId: 'sess_slow_ok_001', response: '慢任务自然完成' }));
+  }, 1300);
+} else if (scenario === 'zcode-logged-parallel-b') {
+  // 模拟真实 ZCode 写入 jsonl 日志后完成任务
+  const logDir = process.env.ZCODE_LOG_DIR;
+  const sid = resume || 'sess_zcode_logged_001';
+  if (logDir) {
+    fs.mkdirSync(logDir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const logFile = path.join(logDir, `zcode-${today}.jsonl`);
+    const nowIso = new Date().toISOString();
+    const events = [
+      { timestamp: nowIso, event: 'bootstrap.app.startup.completed', sessionId: sid, traceId: 'trace-logged-1', context: { workingDirectory: cwd } },
+      { timestamp: nowIso, event: 'model.request.started', sessionId: sid, context: { iteration: 1 } },
+      { timestamp: nowIso, event: 'turn.completed', sessionId: sid, context: { toolCallCount: 2 } },
+    ];
+    fs.appendFileSync(logFile, `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+  }
+  fs.mkdirSync(path.join(cwd, 'src', 'billing'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'billing'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'billing', 'bill.js'), 'export function total(a, b) { return a + b; }\n', 'utf8');
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'billing', 'bill.test.js'),
+    "import assert from 'node:assert/strict';\nimport { total } from '../../src/billing/bill.js';\nassert.equal(total(2, 3), 5);\n",
+    'utf8'
+  );
+  console.log(JSON.stringify({ sessionId: sid, response: 'billing 日志正常完成' }));
 } else {
   console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
   process.exit(1);

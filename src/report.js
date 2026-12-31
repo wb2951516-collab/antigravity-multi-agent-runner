@@ -135,8 +135,16 @@ export function renderReportMarkdown({
     if (telemetry.activeToolName) {
       tParts.push(`stuck_tool=${telemetry.activeToolName}`);
     }
+    if (telemetry.observerBlind) {
+      tParts.unshift('OBSERVER_BLIND');
+    }
     lines.push('EXECUTION TIMELINE:');
     lines.push(`  ${tParts.join(' | ')}`);
+    if (telemetry.observerBlind) {
+      lines.push(
+        `OBSERVER_BLIND: ${telemetry.observerBlindReason || '未匹配到 ZCode 日志事件'}（已退回只等不杀，建议运行 amr doctor 核验 ZCode 版本与日志兼容性）`
+      );
+    }
   }
 
   lines.push('EXECUTOR FINAL REPLY (tail <= 600 chars):');

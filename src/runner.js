@@ -20,8 +20,10 @@ import {
   listAllTasks,
   readMergeLog,
   writeRunJson,
+  writeVerifiedZCodeFingerprint,
 } from './state.js';
 import {
+  collectZCodeFingerprint,
   inspectZCodeActualRoute,
   prepareZCodeModelOverride,
   resolveBasePersonalConfigPath,
@@ -101,16 +103,29 @@ export async function executeAttempt({
           ? 0
           : spec.timeout_sec;
 
-  // 为 ZCode 挂载实时日志观测器（打破 --json 全缓冲黑盒 + 支持 turn.completed 自动收口）
+  // 为 ZCode 采集 CLI 版本指纹并挂载实时日志观测器（打破 --json 全缓冲黑盒 + 观测自检 + turn.completed 自动收口）
   let observer = null;
+  let zcodeFingerprint = null;
+  let zcodeLogDir = undefined;
   let lastHeartbeatMs = Date.now();
   const quietProgress = process.env.AMR_QUIET_PROGRESS === '1';
   if (invocation.cliName === 'zcode') {
+    zcodeFingerprint = await collectZCodeFingerprint({
+      cmdArray: invocation.cliCfg.cmd,
+      env: execEnv,
+      cwd: runState.worktreePath,
+    });
+    zcodeLogDir = execEnv.ZCODE_LOG_DIR || process.env.ZCODE_LOG_DIR || undefined;
+    const rawBindTimeout = Number(execEnv.AMR_OBSERVER_BIND_TIMEOUT_MS || process.env.AMR_OBSERVER_BIND_TIMEOUT_MS);
+    const bindTimeoutMs = Number.isFinite(rawBindTimeout) && rawBindTimeout > 0 ? rawBindTimeout : 60_000;
+
     observer = new ZCodeObserver({
       worktreePath: runState.worktreePath,
+      ...(zcodeLogDir ? { logDir: zcodeLogDir } : {}),
       progressPath: taskPaths.progressPath,
       timelinePath: taskPaths.timelinePath,
       sessionIdHint: invocation.resumed ? sessionIdForResume : null,
+      bindTimeoutMs,
       getChangedFilesCount: () => {
         try {
           return getWorktreeChangedFiles(runState.worktreePath, runState.baseSha).length;
@@ -162,6 +177,11 @@ export async function executeAttempt({
         ? ({ elapsedSec }) => {
             const nowMs = Date.now();
             const snap = observer.poll(nowMs);
+            if (snap.observerBlind) {
+              const reason = `OBSERVER_BLIND（已运行 ${formatDurationCompact(elapsedSec)}），退回只等不杀模式`;
+              observer.recordExtension(reason, nowMs);
+              return { extend: true, reason };
+            }
             if (resolvedMaxTimeoutSec === 0) {
               const reason = `已运行 ${formatDurationCompact(elapsedSec)}，当前阶段=${snap.phase} (iter=${snap.iteration})，max_timeout_sec=0 继续等待完成`;
               observer.recordExtension(reason, nowMs);
@@ -178,7 +198,10 @@ export async function executeAttempt({
       shouldFinishEarly: observer
         ? () => {
             const nowMs = Date.now();
-            observer.poll(nowMs);
+            const snap = observer.poll(nowMs);
+            if (snap.observerBlind) {
+              return { finish: false };
+            }
             if (observer.isTurnCompletedStuck(nowMs, 15_000)) {
               const reason = 'ZCode 已完成 turn.completed，但进程滞留超 15 秒（疑似后台子进程未释放），自动回收并继续验收';
               observer.recordNote(reason, nowMs);
@@ -231,6 +254,7 @@ export async function executeAttempt({
       const route = inspectZCodeActualRoute({
         traceId: effectiveTraceId,
         sessionId: effectiveSessionId,
+        ...(zcodeLogDir ? { logDir: zcodeLogDir } : {}),
       });
       if (!actualModel && route.providerId && route.modelId) {
         actualModel = { providerId: route.providerId, modelId: route.modelId };
@@ -334,6 +358,9 @@ export async function executeAttempt({
   const telemetry = observerSummary
     ? {
         phase: observerSummary.phase,
+        matchedEventCount: observerSummary.matchedEventCount || 0,
+        observerBlind: Boolean(observerSummary.observerBlind),
+        observerBlindReason: observerSummary.observerBlindReason || null,
         iteration: observerSummary.iteration,
         modelCallsStarted: observerSummary.modelCallsStarted,
         modelCallsCompleted: observerSummary.modelCallsCompleted,
@@ -348,6 +375,29 @@ export async function executeAttempt({
         completedGracefullyAfterTurn: Boolean(execRes.completedGracefullyAfterTurn),
       }
     : null;
+
+  let cliFingerprint = null;
+  if (zcodeFingerprint) {
+    const observerVerified = Boolean(
+      observerSummary && !observerSummary.observerBlind && (observerSummary.matchedEventCount || 0) > 0
+    );
+    cliFingerprint = {
+      cli: invocation.cliName,
+      entryPath: zcodeFingerprint.entryPath,
+      sha256: zcodeFingerprint.sha256,
+      cliVersion: zcodeFingerprint.cliVersion,
+      observerVerified,
+    };
+    if (observerVerified && zcodeFingerprint.sha256) {
+      writeVerifiedZCodeFingerprint({
+        entryPath: zcodeFingerprint.entryPath,
+        sha256: zcodeFingerprint.sha256,
+        cliVersion: zcodeFingerprint.cliVersion,
+        verifiedAt: new Date().toISOString(),
+        taskId: spec.id,
+      });
+    }
+  }
 
   const reportData = {
     taskId: spec.id,
@@ -397,6 +447,7 @@ export async function executeAttempt({
     modelInfo,
     quota: quota.isQuotaExhausted ? quota : null,
     telemetry,
+    cliFingerprint,
     mainRepoSnapshot: {
       beforeRefs,
       afterRefs,
@@ -413,6 +464,9 @@ export async function executeAttempt({
   runState.sessionId = effectiveSessionId;
   runState.sessionResumed = invocation.resumed;
   runState.sessionReason = invocation.sessionReason;
+  if (cliFingerprint) {
+    runState.cliFingerprint = cliFingerprint;
+  }
   runState.latestReport = reportData;
   runState.attempts.push(attemptRecord);
   runState.updatedAt = new Date().toISOString();

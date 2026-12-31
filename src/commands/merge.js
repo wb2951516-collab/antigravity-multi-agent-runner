@@ -11,7 +11,7 @@ import {
 } from '../git.js';
 import { checkScope } from '../glob.js';
 import { extractTailLines } from '../guardrails.js';
-import { runShellTest } from '../process.js';
+import { MIN_TEST_TIMEOUT_SEC, runShellTest } from '../process.js';
 import {
   acquireMergeLock,
   appendMergeLog,
@@ -94,10 +94,11 @@ export async function cmdMerge(taskId, options, cwd = process.cwd()) {
     }
 
     if (runState.test?.command) {
-      const retest = await runShellTest(runState.test.command, wt, runState.timeout_sec || 1800);
+      const retestTimeoutSec = Math.max(MIN_TEST_TIMEOUT_SEC, runState.timeout_sec || 1800);
+      const retest = await runShellTest(runState.test.command, wt, retestTimeoutSec);
       if (retest.timedOut) {
         throw new AmrError(
-          `合入最新 ${runState.baseBranch} 后重跑测试超时 (${runState.timeout_sec}s)，已中止（主分支未改动）`,
+          `合入最新 ${runState.baseBranch} 后重跑测试超时 (${retestTimeoutSec}s)，已中止（主分支未改动）`,
           EXIT_TIMEOUT
         );
       }
