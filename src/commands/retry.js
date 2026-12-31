@@ -6,6 +6,50 @@ import { getRepoRoot } from '../git.js';
 import { parseAndValidateSpec } from '../spec.js';
 import { getAttemptPaths, getTaskPaths, readRunJson } from '../state.js';
 import { executeAttempt } from '../runner.js';
+import { findLatestZCodeSessionForWorktree } from '../zcode.js';
+
+export function resolveResumeSessionId(
+  repoRoot,
+  runState,
+  { cliName = null, targetExecutor = null, logDir = null } = {}
+) {
+  if (runState?.sessionId) {
+    return { sessionId: String(runState.sessionId), source: 'run.json' };
+  }
+
+  const taskPaths = getTaskPaths(repoRoot, runState.id);
+  if (fs.existsSync(taskPaths.progressPath)) {
+    try {
+      const prog = JSON.parse(fs.readFileSync(taskPaths.progressPath, 'utf8'));
+      if (prog && typeof prog.sessionId === 'string' && prog.sessionId.trim()) {
+        return { sessionId: prog.sessionId.trim(), source: 'progress.json' };
+      }
+    } catch {}
+  }
+
+  const expectedExec = targetExecutor || runState.executor;
+  const attempts = Array.isArray(runState.attempts) ? runState.attempts : [];
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const att = attempts[i];
+    if (att?.executor === expectedExec && typeof att?.session?.id === 'string' && att.session.id.trim()) {
+      return { sessionId: att.session.id.trim(), source: 'attempts' };
+    }
+  }
+
+  if (cliName === 'zcode' && runState.worktreePath) {
+    const sinceMs = Date.parse(runState.createdAt || '') || 0;
+    const fromLog = findLatestZCodeSessionForWorktree({
+      worktreePath: runState.worktreePath,
+      sinceMs,
+      ...(logDir ? { logDir } : {}),
+    });
+    if (fromLog) {
+      return { sessionId: fromLog, source: 'zcode-log' };
+    }
+  }
+
+  return { sessionId: null, source: null };
+}
 
 export async function cmdRetry(taskId, options, cwd = process.cwd()) {
   if (!taskId) {
@@ -62,15 +106,29 @@ export async function cmdRetry(taskId, options, cwd = process.cwd()) {
   }
 
   const switchedExecutor = targetExecutor !== runState.executor;
+  const targetExecCfg = config.executors?.[targetExecutor] || {};
+  const targetCliName = targetExecCfg.cli || runState.cli || null;
+  const targetCliEnv = { ...(config.clis?.[targetCliName]?.env || {}), ...(targetExecCfg.env || {}) };
+  const resolvedLogDir = targetCliEnv.ZCODE_LOG_DIR || process.env.ZCODE_LOG_DIR || null;
+
   let sessionIdForResume = null;
+  let sessionResumeSource = null;
   let forceNewSessionReason = null;
 
   if (switchedExecutor) {
     forceNewSessionReason = `通过 --executor 从 ${runState.executor} 切换了执行端为 ${targetExecutor}（强制开新会话）`;
-  } else if (runState.sessionId) {
-    sessionIdForResume = runState.sessionId;
   } else {
-    forceNewSessionReason = '上次未解析到 session id，已开新会话';
+    const resolved = resolveResumeSessionId(repoRoot, runState, {
+      cliName: targetCliName,
+      targetExecutor,
+      logDir: resolvedLogDir,
+    });
+    if (resolved.sessionId) {
+      sessionIdForResume = resolved.sessionId;
+      sessionResumeSource = resolved.source;
+    } else {
+      forceNewSessionReason = '上次未解析到 session id，已开新会话';
+    }
   }
 
   const nextAttempt = (runState.attempts?.length || 0) + 1;
@@ -94,6 +152,7 @@ export async function cmdRetry(taskId, options, cwd = process.cwd()) {
     attemptNumber: nextAttempt,
     feedbackIndex,
     sessionIdForResume,
+    sessionResumeSource,
     forceNewSessionReason,
   });
 

@@ -257,6 +257,73 @@ if (scenario === 'timeout') {
     'utf8'
   );
   console.log(JSON.stringify({ sessionId: sid, response: 'billing 日志正常完成' }));
+} else if (scenario === 'zcode-timeout-with-log') {
+  // 写入启动日志（含 sessionId）后挂起直到硬超时（stdout 保持为空，验证观测器回填）
+  const logDir = process.env.ZCODE_LOG_DIR;
+  const sid = 'sess_obs_backfill_001';
+  if (logDir) {
+    fs.mkdirSync(logDir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const logFile = path.join(logDir, `zcode-${today}.jsonl`);
+    const nowIso = new Date().toISOString();
+    const events = [
+      { timestamp: nowIso, event: 'bootstrap.app.startup.completed', sessionId: sid, traceId: 'trace-to-1', context: { workingDirectory: cwd } },
+      { timestamp: nowIso, event: 'model.request.started', sessionId: sid, context: { iteration: 1 } },
+    ];
+    fs.appendFileSync(logFile, `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+  }
+  setTimeout(() => {}, 60000);
+} else if (scenario === 'zcode-resume-ok') {
+  const logDir = process.env.ZCODE_LOG_DIR;
+  const sid = resume || 'sess_unexpected_new';
+  if (logDir) {
+    fs.mkdirSync(logDir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const logFile = path.join(logDir, `zcode-${today}.jsonl`);
+    const nowIso = new Date().toISOString();
+    const events = [
+      { timestamp: nowIso, event: 'session.resumed', sessionId: sid, traceId: 'trace-res-1', context: { workingDirectory: cwd } },
+      { timestamp: nowIso, event: 'model.request.started', sessionId: sid, context: { iteration: 1 } },
+      { timestamp: nowIso, event: 'turn.completed', sessionId: sid, context: { toolCallCount: 2 } },
+    ];
+    fs.appendFileSync(logFile, `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+  }
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export function login(u) { return `ok:${u}`; }\n', 'utf8');
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+    'utf8'
+  );
+  console.log(JSON.stringify({ sessionId: sid, response: `续跑完成 (resumedFrom=${resume || 'NONE'})` }));
+} else if (scenario === 'zcode-resume-fail-fallback') {
+  if (resume) {
+    console.error(`Error: session_not_found - Session not found: ${resume}`);
+    process.exit(1);
+  }
+  const logDir = process.env.ZCODE_LOG_DIR;
+  const sid = 'sess_fresh_fallback_002';
+  if (logDir) {
+    fs.mkdirSync(logDir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const logFile = path.join(logDir, `zcode-${today}.jsonl`);
+    const nowIso = new Date().toISOString();
+    const events = [
+      { timestamp: nowIso, event: 'bootstrap.app.startup.completed', sessionId: sid, traceId: 'trace-fb-2', context: { workingDirectory: cwd } },
+      { timestamp: nowIso, event: 'turn.completed', sessionId: sid, context: { toolCallCount: 1 } },
+    ];
+    fs.appendFileSync(logFile, `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+  }
+  fs.mkdirSync(path.join(cwd, 'src', 'billing'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'billing'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'billing', 'bill.js'), 'export function total(a, b) { return a + b; }\n', 'utf8');
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'billing', 'bill.test.js'),
+    "import assert from 'node:assert/strict';\nimport { total } from '../../src/billing/bill.js';\nassert.equal(total(2, 3), 5);\n",
+    'utf8'
+  );
+  console.log(JSON.stringify({ sessionId: sid, response: '自动回退新会话并完成' }));
 } else {
   console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
   process.exit(1);

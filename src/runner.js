@@ -24,6 +24,7 @@ import {
 } from './state.js';
 import {
   collectZCodeFingerprint,
+  detectResumeFailure,
   inspectZCodeActualRoute,
   prepareZCodeModelOverride,
   resolveBasePersonalConfigPath,
@@ -48,6 +49,7 @@ export async function executeAttempt({
   attemptNumber,
   feedbackIndex = 0,
   sessionIdForResume = null,
+  sessionResumeSource = null,
   forceNewSessionReason = null,
 }) {
   const taskPaths = getTaskPaths(repoRoot, spec.id);
@@ -55,12 +57,15 @@ export async function executeAttempt({
   fs.mkdirSync(attemptPaths.dir, { recursive: true });
 
   const prompt = buildShortPrompt(feedbackIndex);
-  const invocation = buildExecutorInvocation(config, executorName, {
+  let invocation = buildExecutorInvocation(config, executorName, {
     prompt,
     cwd: runState.worktreePath,
     sessionId: sessionIdForResume,
     forceNewSessionReason,
   });
+  if (invocation.resumed && sessionResumeSource && sessionResumeSource !== 'run.json') {
+    invocation.sessionReason = `${invocation.sessionReason}（来源: ${sessionResumeSource}）`;
+  }
 
   // 确保 .amr/ 与该 CLI 声明的副产物目录写入仓库共享的 info/exclude
   ensureInfoExclude(repoRoot, '.amr/');
@@ -68,9 +73,10 @@ export async function executeAttempt({
     ensureInfoExclude(repoRoot, pat);
   }
 
-  // 主仓库执行前快照
+  // 主仓库执行前快照 & worktree 执行前快照（用于区分续跑失败前是否已有新改动）
   const beforeRefs = snapshotRefs(repoRoot);
   const beforeStatus = snapshotStatus(repoRoot);
+  const wtStatusBeforeExec = snapshotStatus(runState.worktreePath);
 
   // 标记运行中状态并落盘
   runState.lifecycle = 'RUNNING';
@@ -103,11 +109,10 @@ export async function executeAttempt({
           ? 0
           : spec.timeout_sec;
 
-  // 为 ZCode 采集 CLI 版本指纹并挂载实时日志观测器（打破 --json 全缓冲黑盒 + 观测自检 + turn.completed 自动收口）
-  let observer = null;
+  // 为 ZCode 采集 CLI 版本指纹
   let zcodeFingerprint = null;
   let zcodeLogDir = undefined;
-  let lastHeartbeatMs = Date.now();
+  let bindTimeoutMs = 60_000;
   const quietProgress = process.env.AMR_QUIET_PROGRESS === '1';
   if (invocation.cliName === 'zcode') {
     zcodeFingerprint = await collectZCodeFingerprint({
@@ -117,41 +122,46 @@ export async function executeAttempt({
     });
     zcodeLogDir = execEnv.ZCODE_LOG_DIR || process.env.ZCODE_LOG_DIR || undefined;
     const rawBindTimeout = Number(execEnv.AMR_OBSERVER_BIND_TIMEOUT_MS || process.env.AMR_OBSERVER_BIND_TIMEOUT_MS);
-    const bindTimeoutMs = Number.isFinite(rawBindTimeout) && rawBindTimeout > 0 ? rawBindTimeout : 60_000;
-
-    observer = new ZCodeObserver({
-      worktreePath: runState.worktreePath,
-      ...(zcodeLogDir ? { logDir: zcodeLogDir } : {}),
-      progressPath: taskPaths.progressPath,
-      timelinePath: taskPaths.timelinePath,
-      sessionIdHint: invocation.resumed ? sessionIdForResume : null,
-      bindTimeoutMs,
-      getChangedFilesCount: () => {
-        try {
-          return getWorktreeChangedFiles(runState.worktreePath, runState.baseSha).length;
-        } catch {
-          return 0;
-        }
-      },
-      onEventLine: (line) => {
-        if (!quietProgress) {
-          process.stderr.write(`${line}\n`);
-        }
-      },
-    });
-    const capNote =
-      resolvedMaxTimeoutSec === 0
-        ? `软观察点 ${spec.timeout_sec}s，max_timeout_sec=0（不设硬上限，等待模型自然完成）`
-        : `软观察点 ${spec.timeout_sec}s，硬上限 ${resolvedMaxTimeoutSec}s`;
-    observer.recordNote(`启动执行端 ${executorName} (${capNote})`);
+    bindTimeoutMs = Number.isFinite(rawBindTimeout) && rawBindTimeout > 0 ? rawBindTimeout : 60_000;
   }
 
-  // 执行无头 CLI
-  let execRes;
-  try {
-    execRes = await runCommandWithTimeout({
-      cmd: invocation.cmd,
-      args: invocation.args,
+  const runExecutorOnce = async (curInvocation, curSessionHint, preNote = null) => {
+    let observer = null;
+    let lastHeartbeatMs = Date.now();
+    if (curInvocation.cliName === 'zcode') {
+      observer = new ZCodeObserver({
+        worktreePath: runState.worktreePath,
+        ...(zcodeLogDir ? { logDir: zcodeLogDir } : {}),
+        progressPath: taskPaths.progressPath,
+        timelinePath: taskPaths.timelinePath,
+        sessionIdHint: curInvocation.resumed ? curSessionHint : null,
+        bindTimeoutMs,
+        getChangedFilesCount: () => {
+          try {
+            return getWorktreeChangedFiles(runState.worktreePath, runState.baseSha).length;
+          } catch {
+            return 0;
+          }
+        },
+        onEventLine: (line) => {
+          if (!quietProgress) {
+            process.stderr.write(`${line}\n`);
+          }
+        },
+      });
+      if (preNote) {
+        observer.recordNote(preNote);
+      }
+      const capNote =
+        resolvedMaxTimeoutSec === 0
+          ? `软观察点 ${spec.timeout_sec}s，max_timeout_sec=0（不设硬上限，等待模型自然完成）`
+          : `软观察点 ${spec.timeout_sec}s，硬上限 ${resolvedMaxTimeoutSec}s`;
+      observer.recordNote(`启动执行端 ${executorName} (${capNote})`);
+    }
+
+    const res = await runCommandWithTimeout({
+      cmd: curInvocation.cmd,
+      args: curInvocation.args,
       cwd: runState.worktreePath,
       env: execEnv,
       timeoutSec: spec.timeout_sec,
@@ -211,14 +221,61 @@ export async function executeAttempt({
           }
         : null,
     });
+
+    const summary = observer ? observer.poll(Date.now()) : null;
+    return { execRes: res, observerSummary: summary };
+  };
+
+  // 执行无头 CLI（若续跑 --resume 明确失败，自动原地回退为新会话重试一次并写明原因）
+  let execRes;
+  let observerSummary = null;
+  let effectiveForceNewReason = forceNewSessionReason;
+  try {
+    const firstRun = await runExecutorOnce(invocation, sessionIdForResume);
+    execRes = firstRun.execRes;
+    observerSummary = firstRun.observerSummary;
+
+    if (invocation.resumed && execRes.exitCode !== 0 && !execRes.timedOut) {
+      const firstTraceErr = observerSummary?.errorText || '';
+      const firstQuota = detectQuotaExhaustion({
+        stdout: execRes.stdout,
+        stderr: execRes.stderr,
+        exitCode: execRes.exitCode,
+        zcodeTraceError: firstTraceErr,
+      });
+      const wtStatusAfterFirst = snapshotStatus(runState.worktreePath);
+      const hadNewFileChanges = JSON.stringify(wtStatusAfterFirst) !== JSON.stringify(wtStatusBeforeExec);
+      const resumeCheck = detectResumeFailure({
+        stdout: execRes.stdout,
+        stderr: execRes.stderr,
+        exitCode: execRes.exitCode,
+        zcodeTraceError: firstTraceErr,
+        durationSec: execRes.durationSec,
+        modelCallsStarted: observerSummary ? observerSummary.modelCallsStarted : 0,
+        hadNewFileChanges,
+        isQuotaExhausted: firstQuota.isQuotaExhausted,
+      });
+
+      if (resumeCheck.isResumeFailure) {
+        const fallbackReason = `续接会话 ${sessionIdForResume} 失败（${resumeCheck.reason}），已自动回退为新会话`;
+        effectiveForceNewReason = fallbackReason;
+        invocation = buildExecutorInvocation(config, executorName, {
+          prompt,
+          cwd: runState.worktreePath,
+          sessionId: null,
+          forceNewSessionReason: fallbackReason,
+        });
+        const fallbackRun = await runExecutorOnce(invocation, null, fallbackReason);
+        execRes = fallbackRun.execRes;
+        observerSummary = fallbackRun.observerSummary;
+      }
+    }
   } finally {
     cleanupZCodeOverride();
   }
 
-  // 做最后一次观测采样并归档 progress.json / timeline.log
-  let observerSummary = null;
-  if (observer) {
-    observerSummary = observer.poll(Date.now());
+  // 归档 progress.json / timeline.log
+  if (observerSummary) {
     if (fs.existsSync(taskPaths.progressPath)) {
       fs.copyFileSync(taskPaths.progressPath, attemptPaths.progressPath);
     }
@@ -237,7 +294,7 @@ export async function executeAttempt({
   const effectiveSessionId =
     parsed.sessionId ||
     observerSummary?.sessionId ||
-    (!forceNewSessionReason && sessionIdForResume ? sessionIdForResume : null);
+    (!effectiveForceNewReason && invocation.resumed && sessionIdForResume ? sessionIdForResume : null);
   const effectiveTraceId = parsed.traceId || observerSummary?.traceId || null;
 
   // ZCode 实际命中模型回查（防静默 fallback 烧错额度池）

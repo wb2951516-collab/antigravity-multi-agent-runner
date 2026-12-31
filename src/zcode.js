@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runCommandWithTimeout } from './process.js';
+import { normalizeComparePath } from './zcode_observer.js';
 
 export function resolveBasePersonalConfigPath(env = {}) {
   if (env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) {
@@ -144,6 +145,132 @@ export function inspectZCodeActualRoute({
     modelId,
     errorText: errorMessages.join('\n'),
   };
+}
+
+function getCandidateLogFilesSince(logDir, sinceMs = 0) {
+  const files = new Set(getCandidateLogFiles(logDir));
+  if (Number.isFinite(sinceMs) && sinceMs > 0) {
+    const startDate = new Date(sinceMs);
+    const nowMs = Date.now();
+    // 最多向前补扫 7 天，避免遍历海量历史目录
+    const clampedStart = Math.max(sinceMs, nowMs - 7 * 24 * 60 * 60 * 1000);
+    for (let ts = clampedStart; ts <= nowMs + 24 * 60 * 60 * 1000; ts += 24 * 60 * 60 * 1000) {
+      const d = new Date(ts);
+      const isoDay = d.toISOString().slice(0, 10);
+      const localDay = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      for (const day of [isoDay, localDay]) {
+        const f = path.join(logDir, `zcode-${day}.jsonl`);
+        if (fs.existsSync(f)) files.add(f);
+      }
+    }
+    if (!Number.isNaN(startDate.getTime())) {
+      const f = path.join(logDir, `zcode-${startDate.toISOString().slice(0, 10)}.jsonl`);
+      if (fs.existsSync(f)) files.add(f);
+    }
+  }
+  return [...files].sort();
+}
+
+export function findLatestZCodeSessionForWorktree({
+  worktreePath,
+  sinceMs = 0,
+  logDir = path.join(os.homedir(), '.zcode', 'cli', 'log'),
+} = {}) {
+  if (!worktreePath || !logDir || !fs.existsSync(logDir)) return null;
+  const normWt = normalizeComparePath(worktreePath);
+  if (!normWt) return null;
+
+  let latestSessionId = null;
+  let latestTsMs = -Infinity;
+
+  for (const file of getCandidateLogFilesSince(logDir, sinceMs)) {
+    let raw;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line || !line.includes('sessionId')) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!obj.sessionId) continue;
+      const ctx = obj.context || {};
+      if (!ctx.workingDirectory || normalizeComparePath(ctx.workingDirectory) !== normWt) continue;
+
+      const parsedTs = obj.timestamp ? Date.parse(obj.timestamp) : 0;
+      const validTs = Number.isFinite(parsedTs) ? parsedTs : 0;
+      if (sinceMs > 0 && validTs > 0 && validTs < sinceMs - 5000) continue;
+
+      if (validTs >= latestTsMs) {
+        latestTsMs = validTs;
+        latestSessionId = String(obj.sessionId);
+      }
+    }
+  }
+
+  return latestSessionId;
+}
+
+const RESUME_FAILURE_PATTERNS = [
+  /session[_\s-]?not[_\s-]?found/i,
+  /session[_\s-]?corrupted/i,
+  /session[_\s-]?expired/i,
+  /no such session/i,
+  /invalid session/i,
+  /(?:cannot|unable to|failed to)\s+resume/i,
+  /resume[_\s-]?failed/i,
+  /会话不存在|恢复会话失败|无法恢复会话|续接会话失败/,
+];
+
+export function detectResumeFailure({
+  stdout = '',
+  stderr = '',
+  exitCode = 0,
+  zcodeTraceError = '',
+  durationSec = null,
+  modelCallsStarted = null,
+  hadNewFileChanges = false,
+  isQuotaExhausted = false,
+} = {}) {
+  if (exitCode === 0 || isQuotaExhausted) {
+    return { isResumeFailure: false, reason: null };
+  }
+
+  const combined = [stderr, zcodeTraceError, String(stdout || '').slice(-4000)]
+    .filter(Boolean)
+    .join('\n');
+
+  for (const re of RESUME_FAILURE_PATTERNS) {
+    const m = combined.match(re);
+    if (m) {
+      const matchedLine =
+        combined
+          .split(/\r?\n/)
+          .find((l) => re.test(l))
+          ?.trim()
+          ?.slice(0, 200) || m[0];
+      return { isResumeFailure: true, reason: matchedLine };
+    }
+  }
+
+  if (
+    typeof durationSec === 'number' &&
+    durationSec <= 15 &&
+    modelCallsStarted === 0 &&
+    !hadNewFileChanges
+  ) {
+    return {
+      isResumeFailure: true,
+      reason: `--resume 在 ${durationSec}s 内异常退出 (exit=${exitCode}) 且未进入模型调用`,
+    };
+  }
+
+  return { isResumeFailure: false, reason: null };
 }
 
 export function checkZCodeAccountCredentialReady({ providerId, env = {} }) {
