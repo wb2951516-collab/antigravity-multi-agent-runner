@@ -121,6 +121,9 @@ export function renderReportMarkdown({
     if (telemetry.totalReasoningChars > 0) {
       tParts.push(`reasoning=${telemetry.totalReasoningChars} chars`);
     }
+    if (telemetry.mcpServerCount !== null && telemetry.mcpServerCount !== undefined) {
+      tParts.push(`mcp=${telemetry.mcpServerCount}/${telemetry.mcpToolCount ?? '?'}`);
+    }
     if (telemetry.extensionsCount > 0) {
       tParts.push(`extensions=${telemetry.extensionsCount}`);
     }

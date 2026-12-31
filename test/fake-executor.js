@@ -5,6 +5,18 @@ import { execFileSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 
+if (args[0] === 'plugins' && args[1] === 'list') {
+  console.log(
+    JSON.stringify([
+      { id: 'documents@zcode-plugins-official', name: 'documents', enabled: true, mcpServerNames: ['plugin:documents:documents'] },
+      { id: 'cloudbase-skills@zcode-plugins-official', name: 'cloudbase-skills', enabled: true, mcpServerNames: ['plugin:cloudbase-skills:cloudbase'] },
+      { id: 'context7@claude-plugins-official', name: 'context7', enabled: true, mcpServerNames: ['plugin:context7:context7'] },
+      { id: 'blender@zcode-plugins-official', name: 'blender', enabled: false, mcpServerNames: [] },
+    ])
+  );
+  process.exit(0);
+}
+
 if (args.includes('--version') || args.includes('-v')) {
   console.log(process.env.FAKE_VERSION || 'zcode 0.18.4');
   process.exit(0);
@@ -387,6 +399,45 @@ if (scenario === 'timeout') {
     console.error('Error: account_provider_not_ready (401 unauthorized)');
     process.exit(1);
   }
+} else if (scenario === 'inspect-wp5-flags') {
+  const tsMode = getArg('--toolsearch-mode') || 'NONE';
+  const wfMode = getArg('--workflow-mode') || 'NONE';
+  const cfgPath = path.join(cwd, '.zcode', 'config.json');
+  let disabledPlugins = 0;
+  let keptContext7 = false;
+  if (fs.existsSync(cfgPath)) {
+    const obj = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const map = obj.plugins?.enabledPlugins || {};
+    disabledPlugins = Object.values(map).filter((v) => v === false).length;
+    keptContext7 = map['context7@claude-plugins-official'] !== false;
+  }
+  const logDir = process.env.ZCODE_LOG_DIR;
+  const sid = 'sess_wp5_flags_001';
+  if (logDir) {
+    fs.mkdirSync(logDir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const nowIso = new Date().toISOString();
+    const events = [
+      { timestamp: nowIso, event: 'bootstrap.app.startup.completed', sessionId: sid, context: { workingDirectory: cwd } },
+      { timestamp: nowIso, event: 'mcp.startup.completed', sessionId: sid, durationMs: 800, context: { serverCount: 1, toolCount: 2 } },
+      { timestamp: nowIso, event: 'turn.completed', sessionId: sid, context: { toolCallCount: 2 } },
+    ];
+    fs.appendFileSync(path.join(logDir, `zcode-${today}.jsonl`), `${events.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+  }
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'src', 'auth', 'login.js'), 'export function login(u) { return `ok:${u}`; }\n', 'utf8');
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    "import assert from 'node:assert/strict';\nimport { login } from '../../src/auth/login.js';\nassert.equal(login('a'), 'ok:a');\n",
+    'utf8'
+  );
+  console.log(
+    JSON.stringify({
+      sessionId: sid,
+      response: `WP5 verified: toolsearch=${tsMode}, workflow=${wfMode}, disabledPlugins=${disabledPlugins}, keptContext7=${keptContext7}`,
+    })
+  );
 } else {
   console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
   process.exit(1);

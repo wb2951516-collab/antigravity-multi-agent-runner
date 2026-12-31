@@ -99,10 +99,24 @@ function substituteTokens(list, vars) {
   });
 }
 
+function upsertCliOption(args, flag, value) {
+  if (value === null || value === undefined || value === '') return;
+  const idx = args.indexOf(flag);
+  if (idx >= 0) {
+    if (idx + 1 < args.length && !String(args[idx + 1]).startsWith('-')) {
+      args[idx + 1] = String(value);
+    } else {
+      args.splice(idx + 1, 0, String(value));
+    }
+  } else {
+    args.push(flag, String(value));
+  }
+}
+
 export function buildExecutorInvocation(
   config,
   executorName,
-  { prompt, cwd, sessionId = null, forceNewSessionReason = null }
+  { prompt, cwd, sessionId = null, forceNewSessionReason = null, specOptions = {} }
 ) {
   const execCfg = config.executors?.[executorName];
   if (!execCfg) {
@@ -153,6 +167,30 @@ export function buildExecutorInvocation(
   const execArgs = substituteTokens(execCfg.args || [], vars);
 
   const args = [...cmdPrefixArgs, ...resumeArgs, ...promptArgs, ...extraArgs, ...execArgs];
+
+  // 三层优先级：任务书 spec > 执行端档位 > CLI 全局配置
+  const toolsearchMode =
+    specOptions?.toolsearch_mode ?? execCfg.toolsearch_mode ?? cliCfg.toolsearch_mode ?? null;
+  const workflowMode =
+    specOptions?.workflow_mode ?? execCfg.workflow_mode ?? cliCfg.workflow_mode ?? null;
+  const rawLean =
+    specOptions?.lean_headless ?? execCfg.lean_headless ?? cliCfg.lean_headless ?? false;
+  const leanHeadless = Boolean(rawLean);
+  const rawKeepPlugins =
+    specOptions?.keep_plugins ?? execCfg.keep_plugins ?? cliCfg.keep_plugins ?? [];
+  const keepPlugins = Array.isArray(rawKeepPlugins)
+    ? rawKeepPlugins.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+
+  if (cliName === 'zcode') {
+    if (toolsearchMode) {
+      upsertCliOption(args, '--toolsearch-mode', toolsearchMode);
+    }
+    if (workflowMode) {
+      upsertCliOption(args, '--workflow-mode', workflowMode);
+    }
+  }
+
   const env = { ...(cliCfg.env || {}), ...(execCfg.env || {}) };
   const ignoredArtifacts = Array.isArray(cliCfg.ignored_artifacts) ? cliCfg.ignored_artifacts : [];
 
@@ -176,5 +214,9 @@ export function buildExecutorInvocation(
     zcodeModel: execCfg.zcode_model || null,
     onQuotaFallback: execCfg.on_quota_fallback || null,
     maxTimeoutSec: execMaxTimeout,
+    toolsearchMode,
+    workflowMode,
+    leanHeadless,
+    keepPlugins,
   };
 }

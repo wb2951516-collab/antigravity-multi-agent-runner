@@ -352,12 +352,14 @@ export async function probeZCodeStartPlan({
 
   const prompt = '只回复 OK，不要调用任何工具，不要修改任何文件。';
   const [cmd, ...cmdPrefixArgs] = cliCfg.cmd.map(String);
+  // 在独立临时空目录运行探测，避免在用户仓库留下 .mimosa/ 等副产物
+  const probeTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amr-probe-'));
   const substitute = (list) =>
-    (list || []).map((item) => String(item).replaceAll('{prompt}', prompt).replaceAll('{cwd}', cwd));
+    (list || []).map((item) => String(item).replaceAll('{prompt}', prompt).replaceAll('{cwd}', probeTempDir));
   const promptArgs =
     Array.isArray(cliCfg.prompt_args) && cliCfg.prompt_args.length > 0
       ? substitute(cliCfg.prompt_args)
-      : ['-p', prompt, '--cwd', cwd, '--json', '--mode', 'yolo'];
+      : ['-p', prompt, '--cwd', probeTempDir, '--json', '--mode', 'yolo'];
   const extraArgs = substitute(cliCfg.extra_args || []);
   const args = [...cmdPrefixArgs, ...promptArgs, ...extraArgs];
 
@@ -366,12 +368,15 @@ export async function probeZCodeStartPlan({
     res = await runCommandWithTimeout({
       cmd,
       args,
-      cwd,
+      cwd: probeTempDir,
       env: execEnv,
       timeoutSec,
     });
   } finally {
     cleanup();
+    try {
+      fs.rmSync(probeTempDir, { recursive: true, force: true });
+    } catch {}
   }
 
   const parsed = parseExecutorOutput(res.stdout, cliCfg, res.stderr);
@@ -534,4 +539,145 @@ export function compareZCodeFingerprint(current, verifiedBaseline) {
     current,
     baseline: verifiedBaseline,
   };
+}
+
+function matchesPluginWhitelist(pluginId, whitelist) {
+  if (!Array.isArray(whitelist) || whitelist.length === 0) return false;
+  const full = String(pluginId).toLowerCase();
+  const shortName = full.includes('@') ? full.slice(0, full.indexOf('@')) : full;
+  return whitelist.some((entry) => {
+    const norm = String(entry).trim().toLowerCase();
+    return norm === full || norm === shortName;
+  });
+}
+
+export async function listEnabledZCodePluginIds({
+  cmdArray,
+  env = {},
+  cwd = process.cwd(),
+  userConfigPath = path.join(os.homedir(), '.zcode', 'cli', 'config.json'),
+} = {}) {
+  if (Array.isArray(cmdArray) && cmdArray.length > 0) {
+    const [cmd, ...prefixArgs] = cmdArray.map(String);
+    try {
+      const res = await runCommandWithTimeout({
+        cmd,
+        args: [...prefixArgs, 'plugins', 'list', '--json'],
+        cwd,
+        env,
+        timeoutSec: 15,
+      });
+      if (!res.timedOut && res.exitCode === 0 && res.stdout) {
+        const start = res.stdout.indexOf('[');
+        if (start >= 0) {
+          const list = JSON.parse(res.stdout.slice(start));
+          if (Array.isArray(list)) {
+            return list
+              .filter((p) => p && p.enabled === true && typeof p.id === 'string')
+              .map((p) => p.id);
+          }
+        }
+      }
+    } catch {
+      // 兜底读用户配置文件
+    }
+  }
+
+  if (userConfigPath && fs.existsSync(userConfigPath)) {
+    try {
+      const obj = JSON.parse(fs.readFileSync(userConfigPath, 'utf8'));
+      const map = obj?.plugins?.enabledPlugins || {};
+      return Object.entries(map)
+        .filter(([, enabled]) => enabled === true)
+        .map(([id]) => id);
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
+
+export async function prepareZCodeLeanWorkspace({
+  cmdArray,
+  worktreePath,
+  keepPlugins = [],
+  env = {},
+  userConfigPath = path.join(os.homedir(), '.zcode', 'cli', 'config.json'),
+} = {}) {
+  if (!worktreePath) {
+    return { configPath: null, disabledPlugins: [], keptPlugins: [], cleanup: () => {} };
+  }
+
+  const enabledIds = await listEnabledZCodePluginIds({
+    cmdArray,
+    env,
+    cwd: worktreePath,
+    userConfigPath,
+  });
+
+  const disabledPlugins = [];
+  const keptPlugins = [];
+  for (const id of enabledIds) {
+    if (matchesPluginWhitelist(id, keepPlugins)) {
+      keptPlugins.push(id);
+    } else {
+      disabledPlugins.push(id);
+    }
+  }
+
+  if (disabledPlugins.length === 0) {
+    return { configPath: null, disabledPlugins: [], keptPlugins, cleanup: () => {} };
+  }
+
+  const zcodeDir = path.join(worktreePath, '.zcode');
+  const configPath = path.join(zcodeDir, 'config.json');
+  const dirExistedBefore = fs.existsSync(zcodeDir);
+  const fileExistedBefore = fs.existsSync(configPath);
+  const originalContent = fileExistedBefore ? fs.readFileSync(configPath, 'utf8') : null;
+
+  let mergedObj = {};
+  if (originalContent !== null) {
+    try {
+      const parsed = JSON.parse(originalContent);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        mergedObj = structuredClone(parsed);
+      }
+    } catch {
+      mergedObj = {};
+    }
+  }
+
+  if (!mergedObj.plugins || typeof mergedObj.plugins !== 'object') {
+    mergedObj.plugins = {};
+  }
+  const existingEnabledMap =
+    mergedObj.plugins.enabledPlugins && typeof mergedObj.plugins.enabledPlugins === 'object'
+      ? { ...mergedObj.plugins.enabledPlugins }
+      : {};
+  for (const id of disabledPlugins) {
+    existingEnabledMap[id] = false;
+  }
+  mergedObj.plugins.enabledPlugins = existingEnabledMap;
+
+  fs.mkdirSync(zcodeDir, { recursive: true });
+  fs.writeFileSync(configPath, `${JSON.stringify(mergedObj, null, 2)}\n`, 'utf8');
+
+  const cleanup = () => {
+    try {
+      if (fileExistedBefore && originalContent !== null) {
+        fs.writeFileSync(configPath, originalContent, 'utf8');
+      } else if (fs.existsSync(configPath)) {
+        fs.unlinkSync(configPath);
+      }
+      if (!dirExistedBefore && fs.existsSync(zcodeDir)) {
+        const remaining = fs.readdirSync(zcodeDir);
+        if (remaining.length === 0) {
+          fs.rmdirSync(zcodeDir);
+        }
+      }
+    } catch {}
+  };
+
+  return { configPath, disabledPlugins, keptPlugins, cleanup };
 }

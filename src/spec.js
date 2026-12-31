@@ -2,7 +2,20 @@ import YAML from 'yaml';
 import { AmrError, EXIT_VALIDATION } from './errors.js';
 import { isOverbroadPattern, isUnsafePattern, normalizePath } from './glob.js';
 
-const KNOWN_FIELDS = new Set(['id', 'executor', 'allowed_paths', 'test', 'timeout_sec', 'max_timeout_sec']);
+const KNOWN_FIELDS = new Set([
+  'id',
+  'executor',
+  'allowed_paths',
+  'test',
+  'timeout_sec',
+  'max_timeout_sec',
+  'toolsearch_mode',
+  'workflow_mode',
+  'lean_headless',
+  'keep_plugins',
+]);
+const VALID_TOOLSEARCH_MODES = new Set(['auto', 'native', 'local', 'off']);
+const VALID_WORKFLOW_MODES = new Set(['disabled', 'onDemand', 'alwaysOn']);
 const ID_REGEX = /^[a-z0-9._-]+$/;
 
 function failValidation(field, reason, fix) {
@@ -176,6 +189,65 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
     maxTimeoutSec = data.max_timeout_sec;
   }
 
+  // toolsearch_mode（可选：auto | native | local | off）
+  let toolsearchMode = null;
+  if (data.toolsearch_mode !== undefined && data.toolsearch_mode !== null) {
+    if (typeof data.toolsearch_mode !== 'string' || !VALID_TOOLSEARCH_MODES.has(data.toolsearch_mode.trim())) {
+      failValidation(
+        'toolsearch_mode',
+        `toolsearch_mode 非法（当前值: ${JSON.stringify(data.toolsearch_mode)}，允许值: auto, native, local, off）`,
+        '改为 auto、native、local 或 off，或省略'
+      );
+    }
+    toolsearchMode = data.toolsearch_mode.trim();
+  }
+
+  // workflow_mode（可选：disabled | onDemand | alwaysOn；默认不开）
+  let workflowMode = null;
+  if (data.workflow_mode !== undefined && data.workflow_mode !== null) {
+    if (typeof data.workflow_mode !== 'string' || !VALID_WORKFLOW_MODES.has(data.workflow_mode.trim())) {
+      failValidation(
+        'workflow_mode',
+        `workflow_mode 非法（当前值: ${JSON.stringify(data.workflow_mode)}，允许值: disabled, onDemand, alwaysOn）`,
+        '改为 disabled、onDemand 或 alwaysOn，或省略'
+      );
+    }
+    workflowMode = data.workflow_mode.trim();
+  }
+
+  // lean_headless（可选：boolean，是否对本次无头任务启用独立精简插件/MCP 配置）
+  let leanHeadless = null;
+  if (data.lean_headless !== undefined && data.lean_headless !== null) {
+    if (typeof data.lean_headless !== 'boolean') {
+      failValidation(
+        'lean_headless',
+        `lean_headless 必须是布尔值 true 或 false（当前值: ${JSON.stringify(data.lean_headless)}）`,
+        '设置为 true 或 false，或省略'
+      );
+    }
+    leanHeadless = data.lean_headless;
+  }
+
+  // keep_plugins（可选：字符串数组，在 lean_headless 启用时按需保留的插件 ID 或短名白名单）
+  let keepPlugins = null;
+  if (data.keep_plugins !== undefined && data.keep_plugins !== null) {
+    if (!Array.isArray(data.keep_plugins)) {
+      failValidation(
+        'keep_plugins',
+        `keep_plugins 必须是字符串数组（当前值: ${JSON.stringify(data.keep_plugins)}）`,
+        '使用 YAML 数组，例如 ["context7@claude-plugins-official"]'
+      );
+    }
+    const cleaned = [];
+    for (const item of data.keep_plugins) {
+      if (typeof item !== 'string' || !item.trim()) {
+        failValidation('keep_plugins', 'keep_plugins 中存在空项或非字符串项', '每项都必须是非空插件名或插件 ID');
+      }
+      cleaned.push(item.trim());
+    }
+    keepPlugins = cleaned;
+  }
+
   // 正文不能为空
   if (!body || !body.trim()) {
     failValidation('body', '任务书正文不能为空', '在 frontmatter 下方补充目标、约束与验收标准');
@@ -188,6 +260,10 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
     test: testSpec,
     timeout_sec: timeoutSec,
     max_timeout_sec: maxTimeoutSec,
+    toolsearch_mode: toolsearchMode,
+    workflow_mode: workflowMode,
+    lean_headless: leanHeadless,
+    keep_plugins: keepPlugins,
     body: body.trim(),
     raw: markdown,
   };

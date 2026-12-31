@@ -26,6 +26,7 @@ import {
   collectZCodeFingerprint,
   detectResumeFailure,
   inspectZCodeActualRoute,
+  prepareZCodeLeanWorkspace,
   prepareZCodeModelOverride,
   resolveBasePersonalConfigPath,
 } from './zcode.js';
@@ -57,19 +58,31 @@ export async function executeAttempt({
   fs.mkdirSync(attemptPaths.dir, { recursive: true });
 
   const prompt = buildShortPrompt(feedbackIndex);
+  const specOptions = {
+    toolsearch_mode: spec.toolsearch_mode,
+    workflow_mode: spec.workflow_mode,
+    lean_headless: spec.lean_headless,
+    keep_plugins: spec.keep_plugins,
+  };
   let invocation = buildExecutorInvocation(config, executorName, {
     prompt,
     cwd: runState.worktreePath,
     sessionId: sessionIdForResume,
     forceNewSessionReason,
+    specOptions,
   });
   if (invocation.resumed && sessionResumeSource && sessionResumeSource !== 'run.json') {
     invocation.sessionReason = `${invocation.sessionReason}（来源: ${sessionResumeSource}）`;
   }
 
+  const effectiveIgnoredArtifacts = [...invocation.ignoredArtifacts];
+  if (invocation.cliName === 'zcode' && invocation.leanHeadless && !effectiveIgnoredArtifacts.includes('.zcode/')) {
+    effectiveIgnoredArtifacts.push('.zcode/');
+  }
+
   // 确保 .amr/ 与该 CLI 声明的副产物目录写入仓库共享的 info/exclude
   ensureInfoExclude(repoRoot, '.amr/');
-  for (const pat of invocation.ignoredArtifacts) {
+  for (const pat of effectiveIgnoredArtifacts) {
     ensureInfoExclude(repoRoot, pat);
   }
 
@@ -87,6 +100,8 @@ export async function executeAttempt({
   // 若档位声明了 zcode_model，则在临时目录生成覆写快照，原文件零改动
   const execEnv = { ...invocation.env };
   let cleanupZCodeOverride = () => {};
+  let cleanupLeanWorkspace = () => {};
+  let leanNote = null;
   if (invocation.zcodeModel) {
     const basePersonalConfigPath = resolveBasePersonalConfigPath(execEnv);
     const ov = prepareZCodeModelOverride({
@@ -97,6 +112,17 @@ export async function executeAttempt({
       execEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = ov.overridePath;
       cleanupZCodeOverride = ov.cleanup;
     }
+  }
+  if (invocation.cliName === 'zcode' && invocation.leanHeadless) {
+    const lean = await prepareZCodeLeanWorkspace({
+      cmdArray: invocation.cliCfg.cmd,
+      worktreePath: runState.worktreePath,
+      keepPlugins: invocation.keepPlugins,
+      env: execEnv,
+    });
+    cleanupLeanWorkspace = lean.cleanup;
+    const keptText = lean.keptPlugins.length > 0 ? `，白名单保留 [${lean.keptPlugins.join(', ')}]` : '';
+    leanNote = `无头精简模式: 已在隔离 worktree 临时禁用 ${lean.disabledPlugins.length} 个插件${keptText}`;
   }
 
   // 解析硬超时上限：任务书 > 配置 > ZCode 默认 0（不设硬上限，等其跑完再介入）/ 其他 CLI 沿用 timeout_sec
@@ -231,7 +257,7 @@ export async function executeAttempt({
   let observerSummary = null;
   let effectiveForceNewReason = forceNewSessionReason;
   try {
-    const firstRun = await runExecutorOnce(invocation, sessionIdForResume);
+    const firstRun = await runExecutorOnce(invocation, sessionIdForResume, leanNote);
     execRes = firstRun.execRes;
     observerSummary = firstRun.observerSummary;
 
@@ -264,6 +290,7 @@ export async function executeAttempt({
           cwd: runState.worktreePath,
           sessionId: null,
           forceNewSessionReason: fallbackReason,
+          specOptions,
         });
         const fallbackRun = await runExecutorOnce(invocation, null, fallbackReason);
         execRes = fallbackRun.execRes;
@@ -271,6 +298,7 @@ export async function executeAttempt({
       }
     }
   } finally {
+    cleanupLeanWorkspace();
     cleanupZCodeOverride();
   }
 
@@ -342,7 +370,7 @@ export async function executeAttempt({
 
   // worktree 改动文件（包含新文件、删除、以及若执行端擅自提交的文件）
   const changedFiles = getWorktreeChangedFiles(runState.worktreePath, runState.baseSha);
-  const scopePreview = checkScope(changedFiles, spec.allowed_paths, invocation.ignoredArtifacts);
+  const scopePreview = checkScope(changedFiles, spec.allowed_paths, effectiveIgnoredArtifacts);
 
   // 结果导向：只要未触发额度暂停，且（进程正常结束 或 allowed_paths 内存在改动），即执行 spec.test
   let testResult = null;
@@ -385,7 +413,7 @@ export async function executeAttempt({
   const guardrails = evaluateGuardrails({
     changedFiles,
     allowedPaths: spec.allowed_paths,
-    ignoredArtifacts: invocation.ignoredArtifacts,
+    ignoredArtifacts: effectiveIgnoredArtifacts,
     mainRepo,
     executorExitCode: execRes.exitCode,
     timedOut: execRes.timedOut,
@@ -426,6 +454,11 @@ export async function executeAttempt({
         activeToolName: observerSummary.activeToolName,
         totalTokens: observerSummary.totalTokens,
         totalReasoningChars: observerSummary.totalReasoningChars,
+        mcpServerCount: observerSummary.mcpServerCount,
+        mcpToolCount: observerSummary.mcpToolCount,
+        leanHeadless: invocation.leanHeadless,
+        toolsearchMode: invocation.toolsearchMode,
+        workflowMode: invocation.workflowMode,
         usedBackgroundBash: observerSummary.usedBackgroundBash,
         turnCompleted: observerSummary.turnCompleted,
         extensionsCount: execRes.extensionsCount || 0,
@@ -517,7 +550,7 @@ export async function executeAttempt({
   runState.status = guardrails.status;
   runState.executor = executorName;
   runState.cli = invocation.cliName;
-  runState.ignoredArtifacts = invocation.ignoredArtifacts;
+  runState.ignoredArtifacts = effectiveIgnoredArtifacts;
   runState.sessionId = effectiveSessionId;
   runState.sessionResumed = invocation.resumed;
   runState.sessionReason = invocation.sessionReason;
