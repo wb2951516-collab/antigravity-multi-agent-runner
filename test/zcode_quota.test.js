@@ -95,7 +95,7 @@ test('inspectZCodeActualRoute reads actual providerId/modelId and error by trace
   }
 });
 
-test('checkZCodeAccountCredentialReady validates standalone credential key and flags start-plan unsupported', () => {
+test('checkZCodeAccountCredentialReady validates standalone credential key without hardcoding start-plan block', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amr-zcode-cred-'));
   try {
     const credDir = path.join(dir, '.zcode', 'v2');
@@ -113,18 +113,21 @@ test('checkZCodeAccountCredentialReady validates standalone credential key and f
     assert.equal(missing.ok, false);
     assert.match(missing.reason, /zcode login bigmodel/i);
 
-    const startPlan = checkZCodeAccountCredentialReady({
+    // start-plan 不再写死“源码不支持”：无对应凭证时按凭证缺失提示并引导 --probe start-plan
+    const startPlanMissing = checkZCodeAccountCredentialReady({
       providerId: 'account:bigmodel-start-plan',
       env: { ZCODE_DATA_BASE_DIR: dir },
     });
-    assert.equal(startPlan.ok, false);
-    assert.match(startPlan.reason, /start-plan/i);
+    assert.equal(startPlanMissing.ok, false);
+    assert.doesNotMatch(startPlanMissing.reason, /源码不支持/);
+    assert.match(startPlanMissing.reason, /--probe start-plan/i);
 
-    // 写入合法 standalone key 后应通过
+    // 写入合法 standalone key 后应通过（start-plan 附带实测建议 warning，不阻断）
     fs.writeFileSync(
       path.join(credDir, 'credentials.json'),
       JSON.stringify({
         'account-provider:account:bigmodel-individual-coding-plan:identity': 'enc:v2:os:abc',
+        'account-provider:account:bigmodel-start-plan:identity': 'enc:v2:os:sp1',
       }),
       'utf8'
     );
@@ -133,6 +136,13 @@ test('checkZCodeAccountCredentialReady validates standalone credential key and f
       env: { ZCODE_DATA_BASE_DIR: dir },
     });
     assert.equal(ok.ok, true);
+
+    const spOk = checkZCodeAccountCredentialReady({
+      providerId: 'account:bigmodel-start-plan',
+      env: { ZCODE_DATA_BASE_DIR: dir },
+    });
+    assert.equal(spOk.ok, true);
+    assert.match(spOk.warning || '', /--probe start-plan/i);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

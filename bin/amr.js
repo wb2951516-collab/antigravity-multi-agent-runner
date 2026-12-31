@@ -19,7 +19,7 @@ Usage:
   amr discard <id> --yes
   amr status [--json]
   amr watch <id> [--follow] [--json]
-  amr doctor [--json]
+  amr doctor [--probe start-plan] [--json]
 
 Exit codes:
   0   Success
@@ -61,7 +61,13 @@ function parseCliArgs(argv) {
       options.diff = true;
       options.diffPaths = options.diffPaths || [];
       collectingDiffPaths = true;
-    } else if (tok === '--spec' || tok === '--feedback' || tok === '--executor' || tok === '--max-bytes') {
+    } else if (
+      tok === '--spec' ||
+      tok === '--feedback' ||
+      tok === '--executor' ||
+      tok === '--max-bytes' ||
+      tok === '--probe'
+    ) {
       collectingDiffPaths = false;
       const key = tok === '--max-bytes' ? 'maxBytes' : tok.slice(2);
       const next = argv[i + 1];

@@ -324,6 +324,69 @@ if (scenario === 'timeout') {
     'utf8'
   );
   console.log(JSON.stringify({ sessionId: sid, response: '自动回退新会话并完成' }));
+} else if (scenario === 'probe-start-plan-ok' || scenario === 'probe-start-plan-fallback' || scenario === 'probe-start-plan-error') {
+  const logDir = process.env.ZCODE_LOG_DIR;
+  const ovFile = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+  let requestedProvider = 'account:bigmodel-start-plan';
+  let requestedModel = 'GLM-5.3-Flash';
+  if (ovFile && fs.existsSync(ovFile)) {
+    try {
+      const ov = JSON.parse(fs.readFileSync(ovFile, 'utf8'));
+      requestedProvider = ov.config?.defaultModelSelection?.providerId || requestedProvider;
+      requestedModel = ov.config?.defaultModelSelection?.modelId || requestedModel;
+    } catch {}
+  }
+
+  const traceId = `trace-probe-${scenario}`;
+  const sid = `sess_probe_${scenario}`;
+  const writeLog = (events) => {
+    if (!logDir) return;
+    fs.mkdirSync(logDir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    fs.appendFileSync(
+      path.join(logDir, `zcode-${today}.jsonl`),
+      `${events.map((e) => JSON.stringify(e)).join('\n')}\n`,
+      'utf8'
+    );
+  };
+
+  if (scenario === 'probe-start-plan-ok') {
+    writeLog([
+      {
+        timestamp: new Date().toISOString(),
+        event: 'model.request.completed',
+        traceId,
+        sessionId: sid,
+        context: { providerId: requestedProvider, modelId: requestedModel },
+      },
+    ]);
+    console.log(JSON.stringify({ sessionId: sid, traceId, response: 'OK' }));
+  } else if (scenario === 'probe-start-plan-fallback') {
+    writeLog([
+      {
+        timestamp: new Date().toISOString(),
+        event: 'model.request.completed',
+        traceId,
+        sessionId: sid,
+        context: { providerId: 'deepseek', modelId: 'deepseek-flash' },
+      },
+    ]);
+    console.log(JSON.stringify({ sessionId: sid, traceId, response: 'OK' }));
+  } else {
+    writeLog([
+      {
+        timestamp: new Date().toISOString(),
+        event: 'model.request.failed',
+        level: 'error',
+        traceId,
+        sessionId: sid,
+        message: 'account_provider_not_ready: 401 unauthorized for start-plan',
+        context: { providerId: requestedProvider, modelId: requestedModel, code: 'account_provider_not_ready' },
+      },
+    ]);
+    console.error('Error: account_provider_not_ready (401 unauthorized)');
+    process.exit(1);
+  }
 } else {
   console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
   process.exit(1);

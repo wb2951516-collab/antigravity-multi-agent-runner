@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseExecutorOutput } from './parser.js';
 import { runCommandWithTimeout } from './process.js';
 import { normalizeComparePath } from './zcode_observer.js';
 
@@ -278,19 +279,14 @@ export function checkZCodeAccountCredentialReady({ providerId, env = {} }) {
     return { ok: true, reason: 'custom API provider' };
   }
 
-  if (/start-plan/i.test(providerId)) {
-    return {
-      ok: false,
-      reason:
-        `ZCode 0.18.4 无头 CLI 源码不支持 start-plan（${providerId}），仅支持 individual-coding-plan；请改用 account:bigmodel-individual-coding-plan 或在 ZCode 桌面端使用 Start Plan`,
-    };
-  }
+  const isStartPlan = /start-plan/i.test(String(providerId));
+  const probeHint = isStartPlan ? '；完成后请运行 amr doctor --probe start-plan 实测无头可用性' : '';
 
   const credPath = resolveZCodeCredentialsPath(env);
   if (!fs.existsSync(credPath)) {
     return {
       ok: false,
-      reason: `未找到凭证文件 (${credPath})，请运行 tools/zcode-login-bigmodel.ps1（zcode login bigmodel）完成一次浏览器授权`,
+      reason: `未找到凭证文件 (${credPath})，请运行 tools/zcode-login-bigmodel.ps1（zcode login bigmodel）完成一次浏览器授权${probeHint}`,
     };
   }
 
@@ -298,11 +294,17 @@ export function checkZCodeAccountCredentialReady({ providerId, env = {} }) {
     const obj = JSON.parse(fs.readFileSync(credPath, 'utf8'));
     const requiredKey = `account-provider:${providerId}:identity`;
     if (typeof obj[requiredKey] === 'string' && obj[requiredKey].length > 0) {
-      return { ok: true, reason: 'standalone account credential ready' };
+      return {
+        ok: true,
+        reason: 'standalone account credential ready',
+        ...(isStartPlan
+          ? { warning: 'Start Plan 无头兼容性随 ZCode 版本变化，建议运行 amr doctor --probe start-plan 实测验证' }
+          : {}),
+      };
     }
     return {
       ok: false,
-      reason: `尚未写入 standalone CLI 凭证（缺少 ${requiredKey}），请运行 pwsh -NoProfile -File tools/zcode-login-bigmodel.ps1（zcode login bigmodel）完成一次浏览器授权`,
+      reason: `尚未写入 standalone CLI 凭证（缺少 ${requiredKey}），请运行 pwsh -NoProfile -File tools/zcode-login-bigmodel.ps1（zcode login bigmodel）完成一次浏览器授权${probeHint}`,
     };
   } catch (err) {
     return {
@@ -310,6 +312,117 @@ export function checkZCodeAccountCredentialReady({ providerId, env = {} }) {
       reason: `读取凭证文件失败 (${credPath}): ${err.message}`,
     };
   }
+}
+
+export async function probeZCodeStartPlan({
+  cliCfg,
+  providerId = 'account:bigmodel-start-plan',
+  modelId = 'GLM-5.3-Flash',
+  reasoningLevel = 'low',
+  extraEnv = {},
+  cwd = process.cwd(),
+  timeoutSec = 90,
+} = {}) {
+  const expectedModel = { providerId, modelId, reasoningLevel };
+  if (!cliCfg || !Array.isArray(cliCfg.cmd) || cliCfg.cmd.length === 0) {
+    return {
+      target: 'start-plan',
+      available: false,
+      status: 'UNAVAILABLE',
+      expectedModel,
+      actualModel: null,
+      exitCode: null,
+      durationSec: 0,
+      traceId: null,
+      sessionId: null,
+      replyPreview: '',
+      reason: '未配置有效的 zcode CLI 命令',
+    };
+  }
+
+  const execEnv = { ...(cliCfg.env || {}), ...extraEnv };
+  const basePersonalConfigPath = resolveBasePersonalConfigPath(execEnv);
+  const { overridePath, cleanup } = prepareZCodeModelOverride({
+    zcodeModel: expectedModel,
+    basePersonalConfigPath,
+  });
+  if (overridePath) {
+    execEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = overridePath;
+  }
+
+  const prompt = '只回复 OK，不要调用任何工具，不要修改任何文件。';
+  const [cmd, ...cmdPrefixArgs] = cliCfg.cmd.map(String);
+  const substitute = (list) =>
+    (list || []).map((item) => String(item).replaceAll('{prompt}', prompt).replaceAll('{cwd}', cwd));
+  const promptArgs =
+    Array.isArray(cliCfg.prompt_args) && cliCfg.prompt_args.length > 0
+      ? substitute(cliCfg.prompt_args)
+      : ['-p', prompt, '--cwd', cwd, '--json', '--mode', 'yolo'];
+  const extraArgs = substitute(cliCfg.extra_args || []);
+  const args = [...cmdPrefixArgs, ...promptArgs, ...extraArgs];
+
+  let res;
+  try {
+    res = await runCommandWithTimeout({
+      cmd,
+      args,
+      cwd,
+      env: execEnv,
+      timeoutSec,
+    });
+  } finally {
+    cleanup();
+  }
+
+  const parsed = parseExecutorOutput(res.stdout, cliCfg, res.stderr);
+  const logDir = execEnv.ZCODE_LOG_DIR || process.env.ZCODE_LOG_DIR || undefined;
+  let route = { providerId: null, modelId: null, errorText: '' };
+  if (parsed.traceId || parsed.sessionId) {
+    route = inspectZCodeActualRoute({
+      traceId: parsed.traceId,
+      sessionId: parsed.sessionId,
+      ...(logDir ? { logDir } : {}),
+    });
+  }
+
+  const actualModel =
+    route.providerId && route.modelId ? { providerId: route.providerId, modelId: route.modelId } : null;
+
+  let available = false;
+  let reason = '';
+
+  if (res.timedOut) {
+    reason = `探测超时 (${timeoutSec}s)`;
+  } else if (res.exitCode !== 0) {
+    const errText = [res.stderr, route.errorText, parsed.finalReply]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .join(' | ')
+      .replace(/\s+/g, ' ')
+      .slice(0, 300);
+    reason = errText ? `执行失败 (exit=${res.exitCode}): ${errText}` : `执行失败 (exit=${res.exitCode})`;
+  } else if (actualModel && actualModel.providerId !== providerId) {
+    reason = `发生静默回退：期望 ${providerId}/${modelId}，实际路由到 ${actualModel.providerId}/${actualModel.modelId}`;
+  } else if (actualModel && actualModel.providerId === providerId) {
+    available = true;
+    reason = `探测成功，实际路由确认命中 ${actualModel.providerId}/${actualModel.modelId}`;
+  } else {
+    reason = `进程退出 0 但未能从 ZCode 日志核实实际路由到 ${providerId}（无法确认是否静默回退）`;
+  }
+
+  return {
+    target: 'start-plan',
+    available,
+    status: available ? 'AVAILABLE' : 'UNAVAILABLE',
+    expectedModel,
+    actualModel,
+    exitCode: res.exitCode,
+    durationSec: res.durationSec,
+    traceId: parsed.traceId,
+    sessionId: parsed.sessionId,
+    replyPreview: String(parsed.finalReply || '').slice(0, 120),
+    reason,
+  };
 }
 
 export function resolveZCodeEntryPath(cmdArray) {

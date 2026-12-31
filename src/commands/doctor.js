@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { EXIT_ERROR, EXIT_OK } from '../errors.js';
+import { AmrError, EXIT_ERROR, EXIT_OK, EXIT_VALIDATION } from '../errors.js';
 import { loadConfig } from '../config.js';
 import { getRepoRoot } from '../git.js';
 import { runCommandWithTimeout } from '../process.js';
@@ -9,6 +9,7 @@ import {
   checkZCodeAccountCredentialReady,
   collectZCodeFingerprint,
   compareZCodeFingerprint,
+  probeZCodeStartPlan,
 } from '../zcode.js';
 
 function collectExpectedFlags(cliName, cliCfg, executors) {
@@ -51,7 +52,14 @@ function checkCmdFilesExist(cmdArray) {
   return issues;
 }
 
-export async function cmdDoctor(options, cwd = process.cwd()) {
+export async function cmdDoctor(options = {}, cwd = process.cwd()) {
+  if (options.probe !== undefined && options.probe !== 'start-plan') {
+    throw new AmrError(
+      `不支持的探测目标 "${options.probe}"（当前仅支持: start-plan，用法：amr doctor --probe start-plan）`,
+      EXIT_VALIDATION
+    );
+  }
+
   let repoRoot = null;
   try {
     repoRoot = getRepoRoot(cwd);
@@ -147,6 +155,7 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
     let modelNote = null;
     let credOk = true;
     let credReason = null;
+    let credWarning = null;
 
     if (cfg.zcode_model?.providerId && cfg.zcode_model?.modelId) {
       const rl = cfg.zcode_model.reasoningLevel ? ` (reasoning=${cfg.zcode_model.reasoningLevel})` : '';
@@ -157,6 +166,7 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
         env: mergedEnv,
       });
       credOk = cred.ok;
+      credWarning = cred.warning || null;
       if (!cred.ok) {
         credReason = cred.reason;
         allOk = false;
@@ -171,11 +181,49 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
       onQuotaFallback: cfg.on_quota_fallback || null,
       ok: cliOk && credOk,
       credentialError: credReason,
+      credentialWarning: credWarning,
     };
   });
 
   if (executorEntries.length === 0) {
     allOk = false;
+  }
+
+  let probeResult = null;
+  if (options.probe === 'start-plan') {
+    const zcodeCliCfg = config.clis?.zcode;
+    if (!zcodeCliCfg || !cliResults.zcode?.ok) {
+      probeResult = {
+        target: 'start-plan',
+        available: false,
+        status: 'UNAVAILABLE',
+        expectedModel: { providerId: 'account:bigmodel-start-plan', modelId: 'GLM-5.3-Flash', reasoningLevel: 'low' },
+        actualModel: null,
+        exitCode: null,
+        durationSec: 0,
+        traceId: null,
+        sessionId: null,
+        replyPreview: '',
+        reason: 'zcode CLI 契约检查未通过或未配置，无法执行 Start Plan 探测',
+      };
+    } else {
+      const existingSp = executorEntries.find(([, cfg]) => /start-plan/i.test(cfg.zcode_model?.providerId || ''));
+      const providerId = existingSp?.[1]?.zcode_model?.providerId || 'account:bigmodel-start-plan';
+      const modelId = existingSp?.[1]?.zcode_model?.modelId || 'GLM-5.3-Flash';
+      const reasoningLevel = existingSp?.[1]?.zcode_model?.reasoningLevel || 'low';
+      const extraEnv = existingSp?.[1]?.env || {};
+      probeResult = await probeZCodeStartPlan({
+        cliCfg: zcodeCliCfg,
+        providerId,
+        modelId,
+        reasoningLevel,
+        extraEnv,
+        cwd: repoRoot || cwd,
+      });
+    }
+    if (!probeResult.available) {
+      allOk = false;
+    }
   }
 
   const report = {
@@ -184,6 +232,7 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
     max_retries: config.max_retries,
     executors: executorsSummary,
     clis: cliResults,
+    ...(probeResult ? { probe: probeResult } : {}),
   };
 
   if (options.json) {
@@ -206,6 +255,8 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
         lines.push(`  [${mark}] ${ex.name} -> cli=${ex.cli}${argsText}${modelText}${fbText}`);
         if (ex.credentialError) {
           lines.push(`       WARN/ERROR: ${ex.credentialError}`);
+        } else if (ex.credentialWarning) {
+          lines.push(`       WARN: ${ex.credentialWarning}`);
         }
       }
     }
@@ -225,6 +276,23 @@ export async function cmdDoctor(options, cwd = process.cwd()) {
         } else {
           lines.push(`       WARN: ${res.fingerprint.reason}`);
         }
+      }
+    }
+    if (probeResult) {
+      lines.push('');
+      lines.push(`## Probe: ${probeResult.target}`);
+      const exp = probeResult.expectedModel
+        ? `${probeResult.expectedModel.providerId}/${probeResult.expectedModel.modelId}`
+        : '(unknown)';
+      const act = probeResult.actualModel
+        ? `${probeResult.actualModel.providerId}/${probeResult.actualModel.modelId}`
+        : '(unknown)';
+      lines.push(
+        `  [${probeResult.status}] expected=${exp} actual=${act} duration=${probeResult.durationSec}s`
+      );
+      lines.push(`       reason: ${probeResult.reason}`);
+      if (probeResult.replyPreview) {
+        lines.push(`       reply : ${probeResult.replyPreview}`);
       }
     }
     process.stdout.write(`${lines.join('\n')}\n`);

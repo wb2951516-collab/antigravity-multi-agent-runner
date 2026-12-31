@@ -20,7 +20,7 @@
 
 ## 已知限制与协同分工边界
 
-- **ZCode Start Plan 不支持无头 CLI**：受限于 ZCode `0.18.4` 官方无头 CLI（`zcode.cjs`）源码实现，无头模式**不支持** `account:bigmodel-start-plan`，仅支持 BigModel Coding Plan（`bigmodel-api` / `account:bigmodel-individual-coding-plan`）及自定义 API 供应商；`amr` 已在前置校验中拦截该配置以防白跑。如需消费 **Start Plan** 额度，请采用**桌面端接力**（由 Antigravity 编写任务书与隔离分支/worktree → 在 ZCode 桌面端 UI 中打开并选择 Start Plan 执行 → 回到 Antigravity 审核 diff、跑测试并合入）。
+- **ZCode Start Plan 无头可用性以实测探测为准（不再硬编码拦截）**：`amr` 已移除对 `account:bigmodel-start-plan` 的写死拦截，改为通过 `amr doctor --probe start-plan` 发送最小只读探测并核验实际路由。在当前 ZCode `4.2.4`（CLI `0.18.4`）未写入 standalone Start Plan 凭证时，无头调用会静默回退到其他供应商（`probe` 会明确标 `UNAVAILABLE` 并报出实际回退路由）；如需消费 **Start Plan** 额度，请先用 `amr doctor --probe start-plan` 验证，若不可用则采用**桌面端接力**（Antigravity 编写任务书与隔离 worktree → 在 ZCode 桌面端打开执行 → 回到 Antigravity 审核 diff、跑测试并合入）。
 - **无头模式适用粒度（防超时白烧额度）**：
   - 适合走 `amr run`：边界清晰、单任务 **≤ 3–5 个文件**、约 **5–10 分钟**内可单测闭环的确定性子任务；较大需求建议由 Antigravity 拆成多个路径不重叠的小任务书并行派发。
   - 适合走 ZCode 桌面端接力：跨越多层（如 10+ 文件）、需要复用主仓长期记忆、过程实时可视纠偏或依赖 ZCode 内部子 Agent 长程探索的任务。
@@ -59,7 +59,7 @@ amr doctor
 | `amr merge <id> [--force]` | 仅提交 `allowed_paths` 内改动 → 在 worktree 合入最新基线分支并重跑测试 → squash 合并到主分支并记入 `merge.log` → 清理 worktree 与分支 |
 | `amr discard <id> --yes` | 先将含新文件的完整改动导出到 `discarded.patch`，再删除 worktree 与分支 |
 | `amr status [--json]` | 列出当前仓库所有任务及其生命周期与状态 |
-| `amr doctor [--json]` | 列出全部档位并对每个 CLI 的 `--help` 与账号凭证做契约检查 |
+| `amr doctor [--probe start-plan] [--json]` | 列出全部档位并对各 CLI 的 `--help`、账号凭证与 ZCode 指纹做契约检查；可选 `--probe start-plan` 实测 Start Plan 无头路由可用性 |
 
 ## 退出码约定
 

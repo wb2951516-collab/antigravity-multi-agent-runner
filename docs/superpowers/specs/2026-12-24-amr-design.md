@@ -116,7 +116,7 @@ executors:
 - **prompt 只有一句固定短指令**：“阅读 .amr/TASK_SPEC.md 并严格执行；只修改 allowed_paths 内的文件；不要提交。” 返工时追加“阅读 .amr/FEEDBACK-<n>.md 并修正”。
 - `.amr/`（以及对应 CLI 声明的 `ignored_artifacts`）写进仓库共享的 `info/exclude`，越界检查时忽略这些目录且绝不在 `amr merge` 时被提交。
 - 进程环境里注入 `GIT_TERMINAL_PROMPT=0`。Windows 下超时或取消时，用 `taskkill /T /F` 结束整个进程树。
-- ZCode 没有 `--model` 命令行参数，但支持通过 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 注入临时只读快照覆写 `config.defaultModelSelection`（含必填 `options.reasoningLevel`），实现按档位精确路由供应商（额度池）与模型，且 `amr` **不修改**任何执行端原配置文件。注意：ZCode `0.18.4` 无头 CLI 源码仅支持 `individual-coding-plan` 与自定义 API 供应商，不支持 `start-plan`（仅限桌面端 UI）。
+- ZCode 没有 `--model` 命令行参数，但支持通过 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 注入临时只读快照覆写 `config.defaultModelSelection`（含必填 `options.reasoningLevel`），实现按档位精确路由供应商（额度池）与模型，且 `amr` **不修改**任何执行端原配置文件。关于 Start Plan（`account:bigmodel-start-plan`）：已移除早期硬编码拦截，改为通过 `amr doctor --probe start-plan` 实时探测并核对实际路由（2026-12-31 在 ZCode 4.2.4 / CLI 0.18.4 未写入独立 Start Plan 凭证时实测会静默回退至 `deepseek/deepseek-flash`，探测明确判 `UNAVAILABLE`）。
 
 ## 6. 状态与目录布局
 
