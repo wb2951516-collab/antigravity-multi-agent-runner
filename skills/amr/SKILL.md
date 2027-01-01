@@ -26,17 +26,19 @@ All `amr` subcommands MUST run outside restricted sandboxes (worktrees live at `
 | `amr status [--json]` | Show all tasks, lifecycle (`RUNNING`/`ACTIVE`/`MERGED`/`DISCARDED`), live progress (phase/iter/files/tokens), and guardrail status |
 | `amr watch <id> [--follow] [--json]` | Inspect live progress snapshot and event timeline of a task (`--follow` streams updates until completion) |
 
-**Exit codes:** `0` success (`PASS`/`UNVERIFIED`) | `2` validation/preflight error (executor not started) | `3` guardrail `FAIL` | `4` quota exhausted / rate limited (`PAUSED_QUOTA`, worktree preserved, does not consume retries) | `124` timeout | `1` other error.
+**Exit codes:** `0` success (`PASS` / `PASS_RECOVERED` / `UNVERIFIED`) | `2` validation/preflight error (executor not started) | `3` guardrail `FAIL` | `4` quota exhausted / rate limited (`PAUSED_QUOTA`, worktree preserved, does not consume retries) | `124` timeout | `1` other error.
 
 ## Standard Orchestration Workflow
 
 ### 1. Preflight & Model/Pool Routing
-- When starting in a repo or after CLI updates, run `amr doctor` to verify executors, flags, and ZCode standalone account credentials.
+- When starting in a repo or after CLI updates, run `amr doctor` to verify executors, flags, ZCode standalone account credentials, and ZCode version/entry fingerprint (drift after a ZCode upgrade emits a warning so you can verify observer compatibility).
 - Never modify any executor's own config files (`~/.zcode`, `~/.kimi-code`, `$DSH_HOME`). Switch models and quota pools exclusively by picking an executor profile (`glm`, `glm-flash`, `glm-53`, `kimi`, `kimi-think`, `zcode-ds-pro`, `dsh`) defined in `~/.amr/executors.yaml` or repo `.amr.yaml`.
 - For ZCode profiles declaring `zcode_model`, `amr` injects a temporary read-only `provider_config` snapshot per run and audits the actual routed `providerId/modelId` from ZCode logs (`model-route` guardrail) to prevent silent fallback to a paid API pool.
-- **Dispatch Routing Gate (Headless `amr` vs. ZCode Desktop Handoff):**
-  - **Use headless `amr run`** only for well-scoped, deterministic tasks: typically **<= 3–5 files** (single focused module), clear acceptance tests, and completable in **5–10 min**. For larger work, split into disjoint parallel specs across `zcode`/`kimi`/`dsh` instead of packing everything into one monolithic spec.
-  - **Match reasoning tier & timeout to GLM-5.4 loop architecture:** GLM models only have **three** reasoning tiers: `low`, `high`, and `max`. `GLM-5.4` uses a loop architecture where a single deep-reasoning turn can legitimately take 5–13+ min. For `zcode`, `amr` defaults `max_timeout_sec` to `0` (no hard cap — wait for natural completion + auto-recover if the process hangs >15s after `turn.completed`) and streams live progress to `stderr` / `.git/amr/tasks/<id>/progress.json` / `timeline.log` (inspectable via `amr status` or `amr watch <id>`). Let `amr` finish and notify before Antigravity intervenes; set an explicit `max_timeout_sec: <sec>` only when you intentionally want a hard cutoff.
+- **Default Lean Headless Config for ZCode:** `amr` defaults `zcode` to `toolsearch_mode: auto` and `lean_headless: true` (`keep_plugins: []`), writing an isolated `.zcode/config.json` inside the task worktree (auto-excluded via `.git/info/exclude`, zero impact on ZCode Desktop) to disable non-whitelisted plugins/MCP servers and drastically reduce token overhead. Override per task via `keep_plugins` / `lean_headless` / `toolsearch_mode` / `workflow_mode` when a task genuinely needs a specific plugin or workflow mode.
+- **Dispatch Routing Gate & Concurrency Cap (Headless `amr` vs. ZCode Desktop Handoff):**
+  - **Use headless `amr run`** only for well-scoped, deterministic tasks: typically **<= 3–5 files** (single focused module), clear acceptance tests, and completable in **5–15 min**. For larger work, split into disjoint specs and dispatch in batches.
+  - **Concurrency limit: at most 2 parallel headless tasks per repository (`<= 2` concurrent `amr run`).** Keep `allowed_paths` strictly disjoint, and include **exact entry signatures, key reference file paths, and edge-case constraints** in each task spec to minimize unfocused read-only exploration turns and token spend in large repos.
+  - **Match reasoning tier & timeout to GLM-5.4 loop architecture:** GLM models only have **three** reasoning tiers: `low`, `high`, and `max`. `GLM-5.4` uses a loop architecture where a single deep-reasoning turn can legitimately take 5–13+ min. For `zcode`, `amr` defaults `max_timeout_sec` to `0` (no hard cap — wait for natural completion + auto-recover if the process hangs >15s after `turn.completed`) and streams live progress to `stderr` / `.git/amr/tasks/<id>/progress.json` / `timeline.log` (inspectable via `amr status` or `amr watch <id>`). If ZCode produces no matched log events within 45s, `amr` marks `OBSERVER_BLIND` and falls back to wait-without-killing instead of prematurely terminating healthy work. Let `amr` finish and notify before Antigravity intervenes; set an explicit `max_timeout_sec: <sec>` only when you intentionally want a hard cutoff.
   - **Use ZCode Desktop Handoff (do NOT force into headless `amr`)** whenever: (a) the user wants to consume the **Start Plan** pool and `amr doctor --probe start-plan` reports `UNAVAILABLE` (e.g. missing standalone Start Plan credential causing silent fallback to another pool), (b) the task spans many files/layers (e.g., 10+ files across SQL/shell/backend/tests) that benefit from ZCode's own subagent delegation, main-repo memory, or live steering, or (c) requirements are exploratory/interactive. In desktop handoff, Antigravity still drafts the spec and prepares an isolated branch/worktree if needed, the user runs it in ZCode Desktop, and Antigravity reviews the diff, runs tests, and merges.
 
 ### 2. Write a Valid Task Spec
@@ -68,21 +70,29 @@ max_timeout_sec: 0
 - `test`: executable test command string, or `{ none: "<explicit justification>" }`. Without an executable test, the highest possible status is `UNVERIFIED`.
 - `timeout_sec`: soft observation threshold in seconds (default `1800`).
 - `max_timeout_sec`: optional hard timeout ceiling in seconds. `0` means **no hard cap** (wait for natural completion; default for `zcode` CLI). Positive integers must be `>= timeout_sec`.
-- For parallel tasks, ensure `allowed_paths` are disjoint; overlapping paths are rejected with exit code `2`.
+- `toolsearch_mode`: optional ZCode passthrough (`auto` | `native` | `local` | `off`; default `auto` for `zcode`).
+- `workflow_mode`: optional ZCode passthrough (`disabled` | `onDemand` | `alwaysOn`; omitted by default).
+- `lean_headless`: optional boolean (`true` | `false`; default `true` for `zcode`). When `true`, disables non-whitelisted plugins in an isolated worktree `.zcode/config.json` without touching desktop config.
+- `keep_plugins`: optional string array of plugin IDs or short names to retain when `lean_headless: true` (e.g., `["context7"]`). Precedence across all four options: `spec > executor profile > cli config > built-in defaults`.
+- For parallel tasks, keep concurrency **<= 2 per repository** and ensure `allowed_paths` are disjoint; overlapping paths are rejected with exit code `2`.
+- **Spec quality tip (large repos):** Give exact function/class signatures, reference file paths, and expected return shapes in the spec body so the executor avoids 30+ blind read-only exploration turns.
 
 ### 3. Dispatch in Background (No Polling)
 - Start `amr run --spec <path>` (or `amr retry <id> --feedback <file>`) as a background command via `run_command` (short `WaitMsBeforeAsync`, generous `NotificationTimeoutSeconds`), then wait for the completion notification.
 - **Do NOT poll** `amr status` or run `sleep` loops while waiting.
 
 ### 4. Two-Layer Low-Token Review
-1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS`, `OUT-OF-SCOPE`, `CHANGED`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`).
-2. Inspect Layer 2 only for files that warrant code review: `amr report <id> --diff src/auth/login.js`.
-3. Do NOT dump `.git/amr/tasks/<id>/raw.log` into context unless the summary cannot explain a crash.
+1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS`, `OUT-OF-SCOPE`, `CHANGED`, `EXECUTION TIMELINE` including `mcp`, `tokens`, `auto_closed=turn.completed`, `OBSERVER_BLIND`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`).
+2. Inspect Layer 2 only for files that warrant code review: `amr report <id> --diff src/auth/login.js` (for `PASS_RECOVERED`, inspect the **full diff** of all changed files).
+3. If `OBSERVER_BLIND` appears in the report or `amr watch <id>`, run `amr doctor` to check ZCode version fingerprint drift and log format compatibility.
+4. Do NOT dump `.git/amr/tasks/<id>/raw.log` into context unless the summary cannot explain a crash.
 
 ### 5. Act on the Verdict (Hard Rules)
 - **`PASS` (and spot-check clean):**
   - If `main-repo=WARN` appears (main workspace files changed while running), tell the user what changed and confirm the main working tree is clean before running `amr merge <id>`.
   - Run `amr merge <id>`. It re-merges the latest base branch in the worktree and re-runs tests before touching the base branch.
+- **`PASS_RECOVERED` (process timed out or exited abnormally, yet in-scope changes & tests passed — exit code `0`):**
+  - **MANDATORY FULL DIFF REVIEW BEFORE MERGE:** `amr merge <id>` permits merging `PASS_RECOVERED` without `--force`, but because the process terminated abnormally, code may be incomplete or only passing weak tests. Always inspect the full diff (`amr report <id> --diff`) across all changed files first. Only run `amr merge <id>` after confirming the implementation is complete and sound; otherwise write feedback and run `amr retry <id> --feedback <file>`.
 - **`PAUSED_QUOTA` (exit code `4` — 5h/weekly quota exhausted or rate-limited):**
   - **Stop dispatching** additional queued tasks to the same exhausted pool immediately.
   - Read `amr report <id>` to inspect which pool hit the limit, what partial files are already safely preserved in the worktree (`CHANGED:`), and any `reset_hint`.
@@ -93,7 +103,7 @@ max_timeout_sec: 0
     3. **Desktop handoff (e.g., ZCode Start Plan pool):** user opens `<repo>.amr-wt/<id>` in ZCode Desktop to finish, then returns to Antigravity for `amr report <id>` and `amr merge <id>`.
   - Note: `PAUSED_QUOTA` attempts do **not** consume `max_retries`.
 - **`FAIL` or review issues:**
-  - Write a concise, actionable feedback markdown file and run `amr retry <id> --feedback <file>` (optionally `--executor <name>` to escalate to a stronger model; switching executors always starts a fresh session).
+  - Write a concise, actionable feedback markdown file and run `amr retry <id> --feedback <file>` (optionally `--executor <name>` to escalate to a stronger model; switching executors always starts a fresh session). For same-executor retries, `amr` automatically backfills `sessionId` from `progress.json` or ZCode logs and falls back in-place to a fresh session if `--resume` reports `Session not found` before any new file edits.
   - **Retry limit (default 3 retries):** When retries are exhausted (`exit 2`), STOP immediately and ask the user how to proceed. Never bypass the limit by creating a duplicate task id or raising `max_retries` silently.
 - **`UNVERIFIED` or `--force` merge:**
   - Never run `amr merge <id> --force` without first reporting the unverified/failed checks to the user and receiving explicit approval.
@@ -109,7 +119,9 @@ max_timeout_sec: 0
 | "This attempt failed badly, I'll just `amr discard <id> --yes` and restart" | Destructive action without user consent. Always ask the user before running `amr discard`. |
 | "Retries hit 3, let me run a new task `id-v2` to keep trying" | Hides an unresolvable loop from the user. Stop and escalate to the user at retry limit. |
 | "Tests failed on a minor thing, let me pass `--force` to merge anyway" | Bypasses deterministic guardrails. Never use `--force` without explicit user permission. |
+| "It returned `PASS_RECOVERED` with exit 0, so I'll run `amr merge` directly" | The process exited abnormally; code may be half-written or passing only weak assertions. Always review the complete diff before merging `PASS_RECOVERED`. |
+| "Let me launch 4 parallel headless tasks in the same repo with vague specs" | Exceeds the `<= 2` concurrency cap, causes CPU/IO/rate-limit contention, and triggers dozens of exploratory turns. Batch at `<= 2` concurrent tasks and provide exact signatures/reference paths. |
 | "Let me read the entire `raw.log` to check what the executor did" | Blows up context tokens. Use `amr report <id>` then targeted `amr report <id> --diff <path>`. |
 | "BigModel hit 5h limit (exit 4), let me silently switch to `kimi` / DeepSeek so the task finishes" | Spends paid API credits without consent. Stop, report preserved worktree progress, and ask the user (unless `on_quota_fallback` was explicitly enabled). |
-| "Let me pack a 10+ file multi-layer feature into one headless `zcode` spec with `high`/`max` reasoning" | Single reasoning turns can exceed 10+ min and hit hard timeout; ZCode `--json` buffers stdout until normal exit, losing both `sessionId` and work while burning quota. Split into disjoint <= 3–5 file specs or hand off to ZCode Desktop. |
+| "Let me pack a 10+ file multi-layer feature into one headless `zcode` spec" | Even with `max_timeout_sec: 0` and live observation, oversized multi-layer tasks cause excessive turns, merge risk, and quota burn. Split into disjoint `<= 3–5` file specs (max 2 concurrent) or hand off to ZCode Desktop. |
 | "Let me configure `account:bigmodel-start-plan` for headless `amr run` without probing" | Headless Start Plan availability depends on ZCode version and standalone credentials; without verification it may silently fall back to a paid pool. Run `amr doctor --probe start-plan` first, and hand off to ZCode Desktop whenever it reports `UNAVAILABLE`. |
