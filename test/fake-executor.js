@@ -438,6 +438,27 @@ if (scenario === 'timeout') {
       response: `WP5 verified: toolsearch=${tsMode}, workflow=${wfMode}, disabledPlugins=${disabledPlugins}, keptContext7=${keptContext7}`,
     })
   );
+} else if (scenario === 'gate-loosen') {
+  fs.mkdirSync(path.join(cwd, 'src', 'auth'), { recursive: true });
+  fs.mkdirSync(path.join(cwd, 'tests', 'auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, 'src', 'auth', 'login.js'),
+    'export function login(u) { return `ok:${u}`; }\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(cwd, 'tests', 'auth', 'login.test.js'),
+    [
+      "import assert from 'node:assert/strict';",
+      "import { login } from '../../src/auth/login.js';",
+      "const test = { skip: () => {} };",
+      "test.skip('pending edge case', () => {});",
+      "assert.equal(login('a'), 'ok:a');",
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+  console.log(JSON.stringify({ sessionId: 'sess_gate_loosen_001', response: '已写入含 test.skip 的测试文件' }));
 } else {
   console.error(`Unknown FAKE_SCENARIO: ${scenario}`);
   process.exit(1);

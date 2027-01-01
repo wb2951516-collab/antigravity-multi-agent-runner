@@ -139,10 +139,188 @@ export function createWorktree(repoRoot, taskId, baseRef = 'HEAD') {
   return { worktreePath, branch };
 }
 
-export function removeWorktreeAndBranch(repoRoot, worktreePath, branch) {
+function removeSymlinkOrJunctionOnly(targetPath) {
+  let lst;
+  try {
+    lst = fs.lstatSync(targetPath);
+  } catch {
+    return false;
+  }
+  if (!lst.isSymbolicLink()) return false;
+
+  if (process.platform === 'win32') {
+    // Windows 目录 Junction 用 rmdirSync 只删重解析点本身，绝不穿透目标目录内容
+    try {
+      fs.rmdirSync(targetPath);
+      return true;
+    } catch {
+      fs.unlinkSync(targetPath);
+      return true;
+    }
+  }
+  fs.unlinkSync(targetPath);
+  return true;
+}
+
+export function unlinkWorktreeLinks(worktreePath, linkPaths = []) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return;
+
+  // 1) 优先卸载显式记录的联接路径
+  for (const raw of linkPaths || []) {
+    const rel = normalizePath(raw).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!rel) continue;
+    const dstAbs = path.join(worktreePath, rel);
+    try {
+      removeSymlinkOrJunctionOnly(dstAbs);
+    } catch {}
+  }
+
+  // 2) 保护性递归扫描（遇到符号链接/Junction 立即只删链接节点，绝不进入目标内部）
+  const stack = [worktreePath];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (dir === worktreePath && name === '.git') continue;
+      const full = path.join(dir, name);
+      let lst;
+      try {
+        lst = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) {
+        try {
+          removeSymlinkOrJunctionOnly(full);
+        } catch {}
+      } else if (lst.isDirectory()) {
+        stack.push(full);
+      }
+    }
+  }
+}
+
+export function setupWorktreeLinks(repoRoot, worktreePath, linkPaths = []) {
+  const linked = [];
+  const warnings = [];
+  const excludePatterns = [];
+
+  for (const raw of linkPaths || []) {
+    const rel = normalizePath(raw).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!rel) continue;
+
+    ensureInfoExclude(repoRoot, rel);
+    ensureInfoExclude(repoRoot, `${rel}/`);
+    excludePatterns.push(rel, `${rel}/`);
+
+    const srcAbs = path.join(repoRoot, rel);
+    const dstAbs = path.join(worktreePath, rel);
+
+    let srcStat = null;
+    try {
+      srcStat = fs.statSync(srcAbs);
+    } catch {
+      srcStat = null;
+    }
+    if (!srcStat || !srcStat.isDirectory()) {
+      warnings.push(`worktree_links 源目录在主仓不存在或不是目录: ${rel}`);
+      continue;
+    }
+
+    let dstExists = false;
+    try {
+      fs.lstatSync(dstAbs);
+      dstExists = true;
+    } catch {
+      dstExists = false;
+    }
+    if (dstExists) {
+      warnings.push(`worktree_links 目标路径在 worktree 中已存在，跳过联接: ${rel}`);
+      continue;
+    }
+
+    fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+    fs.symlinkSync(srcAbs, dstAbs, process.platform === 'win32' ? 'junction' : 'dir');
+    linked.push(rel);
+  }
+
+  return { linked, warnings, excludePatterns };
+}
+
+const IGNORED_LINKED_ENV_CACHE_ENTRIES = new Set([
+  '.vite',
+  '.vite-temp',
+  '.cache',
+  '.tmp',
+  '__pycache__',
+]);
+
+function statSummary(absPath, { ignoreCacheEntries = false } = {}) {
+  try {
+    const st = fs.statSync(absPath);
+    if (st.isDirectory()) {
+      const names = fs
+        .readdirSync(absPath)
+        .filter((name) => !ignoreCacheEntries || !IGNORED_LINKED_ENV_CACHE_ENTRIES.has(name))
+        .sort();
+      return { exists: true, isDir: true, count: names.length, entries: names.slice(0, 200) };
+    }
+    return { exists: true, isDir: false, mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return { exists: false };
+  }
+}
+
+export function snapshotLinkedEnv(repoRoot, linkPaths = []) {
+  const snap = {};
+  const probeSubpaths = ['Lib/site-packages', 'Scripts', 'bin', '.package-lock.json'];
+  for (const raw of linkPaths || []) {
+    const rel = normalizePath(raw).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!rel) continue;
+    const baseAbs = path.join(repoRoot, rel);
+    const rootSummary = statSummary(baseAbs, { ignoreCacheEntries: true });
+    const topMtimes = {};
+    if (rootSummary.exists && rootSummary.isDir) {
+      for (const name of rootSummary.entries) {
+        try {
+          topMtimes[name] = fs.lstatSync(path.join(baseAbs, name)).mtimeMs;
+        } catch {}
+      }
+    }
+    const probes = {};
+    for (const sub of probeSubpaths) {
+      const p = path.join(baseAbs, sub);
+      const s = statSummary(p, { ignoreCacheEntries: true });
+      if (s.exists) probes[sub] = s;
+    }
+    snap[rel] = { root: rootSummary, topMtimes, probes };
+  }
+  return snap;
+}
+
+export function diffLinkedEnvSnapshots(before = {}, after = {}) {
+  const warnings = [];
+  const allKeys = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+  for (const rel of [...allKeys].sort()) {
+    if (JSON.stringify(before?.[rel] ?? null) !== JSON.stringify(after?.[rel] ?? null)) {
+      warnings.push(`LINKED-ENV WARN: shared link "${rel}" was modified during execution`);
+    }
+  }
+  return warnings;
+}
+
+export function removeWorktreeAndBranch(repoRoot, worktreePath, branch, linkPaths = []) {
   if (worktreePath && fs.existsSync(worktreePath)) {
+    // 铁律：在 git worktree remove 与 fs.rmSync 递归删除前，必须先安全卸载所有目录联接/符号链接，防止穿透删除主仓目标内容
+    unlinkWorktreeLinks(worktreePath, linkPaths);
     runGit(repoRoot, ['worktree', 'remove', '--force', worktreePath], { allowFailure: true });
     if (fs.existsSync(worktreePath)) {
+      unlinkWorktreeLinks(worktreePath, linkPaths);
       fs.rmSync(worktreePath, { recursive: true, force: true });
       runGit(repoRoot, ['worktree', 'prune'], { allowFailure: true });
     }
@@ -160,6 +338,52 @@ export function getUntrackedNonAmrFiles(worktreeDir) {
     .split(/\r?\n/)
     .map((l) => normalizePath(l))
     .filter((p) => p && !isIgnoredAmrPath(p));
+}
+
+export function getWorktreeChangeStatuses(worktreeDir, baseSha = null) {
+  const entries = [];
+  const seen = new Set();
+
+  const st = runGit(worktreeDir, ['status', '--porcelain=v1', '-uall']);
+  for (const entry of parsePorcelainLines(st.stdout)) {
+    if (isIgnoredAmrPath(entry.path) && (!entry.renamedTo || isIgnoredAmrPath(entry.renamedTo))) {
+      continue;
+    }
+    const key = `${entry.status}|${entry.path}|${entry.renamedTo || ''}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      entries.push(entry);
+    }
+  }
+
+  if (baseSha) {
+    const head = getHeadSha(worktreeDir);
+    if (head !== baseSha) {
+      const ns = runGit(worktreeDir, ['diff', '--name-status', '-M', `${baseSha}..HEAD`], { allowFailure: true });
+      if (ns.ok) {
+        for (const line of ns.stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const parts = trimmed.split('\t');
+          if (parts.length < 2) continue;
+          const rawCode = parts[0];
+          const code = rawCode[0];
+          const p1 = normalizePath(parts[1]);
+          const p2 = parts[2] ? normalizePath(parts[2]) : null;
+          if (isIgnoredAmrPath(p1) && (!p2 || isIgnoredAmrPath(p2))) continue;
+          const status = `${code} `;
+          const entry = { status, path: p1, renamedTo: code === 'R' || code === 'C' ? p2 : null };
+          const key = `${entry.status}|${entry.path}|${entry.renamedTo || ''}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            entries.push(entry);
+          }
+        }
+      }
+    }
+  }
+
+  return entries;
 }
 
 export function getWorktreeChangedFiles(worktreeDir, baseSha = null) {

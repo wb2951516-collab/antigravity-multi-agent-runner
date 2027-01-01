@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import { AmrError, EXIT_VALIDATION } from './errors.js';
+import { isUnsafePattern, normalizePath } from './glob.js';
 
 export const DEFAULT_DIFF_EXCLUDE = [
   'package-lock.json',
@@ -45,6 +46,50 @@ function parseYamlFile(filePath) {
   }
 }
 
+function validateWorktreeLinks(raw, sourceLabel) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new AmrError(
+      `配置文件 worktree_links 必须是相对目录路径数组 (${sourceLabel})`,
+      EXIT_VALIDATION
+    );
+  }
+  const seen = new Set();
+  const result = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new AmrError(
+        `配置文件 worktree_links 中存在空项或非字符串项 (${sourceLabel})`,
+        EXIT_VALIDATION
+      );
+    }
+    if (isUnsafePattern(item)) {
+      throw new AmrError(
+        `配置文件 worktree_links 路径 "${item}" 非法（禁止绝对路径或 ".." 穿越）(${sourceLabel})`,
+        EXIT_VALIDATION
+      );
+    }
+    if (/[*?]/.test(item)) {
+      throw new AmrError(
+        `配置文件 worktree_links 路径 "${item}" 不能包含通配符，请填写具体相对目录路径 (${sourceLabel})`,
+        EXIT_VALIDATION
+      );
+    }
+    const norm = normalizePath(item).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!norm || norm === '.' || norm === '.git' || norm.startsWith('.git/') || norm === '.amr' || norm.startsWith('.amr/')) {
+      throw new AmrError(
+        `配置文件 worktree_links 路径 "${item}" 非法（禁止 "."、".git" 或 ".amr" 目录）(${sourceLabel})`,
+        EXIT_VALIDATION
+      );
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      result.push(norm);
+    }
+  }
+  return result;
+}
+
 export function loadConfig({ repoRoot = null, globalConfigPath = null } = {}) {
   const gPath = globalConfigPath ?? getDefaultGlobalConfigPath();
   const rPath = repoRoot ? path.join(repoRoot, '.amr.yaml') : null;
@@ -76,12 +121,18 @@ export function loadConfig({ repoRoot = null, globalConfigPath = null } = {}) {
       ? rawMaxTimeout
       : null;
 
+  const hasRepoLinks = repoCfg.worktree_links !== undefined;
+  const worktreeLinks = hasRepoLinks
+    ? validateWorktreeLinks(repoCfg.worktree_links, rPath || '.amr.yaml')
+    : validateWorktreeLinks(globalCfg.worktree_links, gPath || 'executors.yaml');
+
   return {
     clis,
     executors,
     max_retries: Number.isInteger(maxRetries) && maxRetries > 0 ? maxRetries : DEFAULT_MAX_RETRIES,
     max_timeout_sec: maxTimeoutSec,
     diff_exclude: Array.isArray(diffExclude) ? diffExclude : DEFAULT_DIFF_EXCLUDE,
+    worktree_links: worktreeLinks,
     sources: {
       global: fs.existsSync(gPath) ? gPath : null,
       repo: rPath && fs.existsSync(rPath) ? rPath : null,

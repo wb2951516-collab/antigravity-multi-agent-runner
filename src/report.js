@@ -9,6 +9,7 @@ export function renderReportMarkdown({
   attempt,
   status,
   checks,
+  baselineTest = null,
   outOfScope = [],
   unauthorizedRefs = [],
   workspaceWarnings = [],
@@ -39,7 +40,23 @@ export function renderReportMarkdown({
   if (checks.modelRoute) {
     checkParts.push(`model-route=${checks.modelRoute.status} (${checks.modelRoute.detail})`);
   }
+  if (checks.gate) {
+    checkParts.push(`gate=${checks.gate.status} (${checks.gate.detail})`);
+  }
   lines.push(`CHECKS: ${checkParts.join(' | ')}`);
+
+  if (baselineTest && baselineTest.status) {
+    if (baselineTest.status === 'PASS') {
+      lines.push(`BASELINE: PASS (exit=${baselineTest.exitCode ?? 0}, ${baselineTest.durationSec ?? 0}s)`);
+    } else if (baselineTest.status === 'FAIL') {
+      const reasonSuffix = baselineTest.reason ? `, ${baselineTest.reason}` : '';
+      lines.push(
+        `BASELINE: FAIL (exit=${baselineTest.exitCode ?? '?'}, ${baselineTest.durationSec ?? 0}s${reasonSuffix})`
+      );
+    } else {
+      lines.push(`BASELINE: SKIPPED (${baselineTest.reason || 'skipped'})`);
+    }
+  }
 
   if (modelInfo && (modelInfo.actual?.modelId || modelInfo.expected?.modelId)) {
     const act =
@@ -88,6 +105,14 @@ export function renderReportMarkdown({
     lines.push('MAIN-REPO WORKSPACE WARN:');
     for (const w of workspaceWarnings) {
       lines.push(`  - ${w}`);
+    }
+  }
+
+  if (checks.gate?.status === 'WARN' && Array.isArray(checks.gate.hits) && checks.gate.hits.length > 0) {
+    lines.push('GATE LOOSENED WARN (requires --ack-gate "<reason>" after full diff review):');
+    for (const h of checks.gate.hits) {
+      const loc = h.line ? `${h.file}:${h.line}` : h.file;
+      lines.push(`  - [${h.category}] ${loc}: ${h.summary}`);
     }
   }
 

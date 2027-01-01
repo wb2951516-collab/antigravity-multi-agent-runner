@@ -1,6 +1,6 @@
 {
   "name": "antigravity-multi-agent-runner",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "amr (Antigravity Multi-agent Runner) — dispatch coding tasks to local headless CLIs in isolated git worktrees with deterministic guardrails",
   "license": "MIT",
   "author": "wb2951516-collab",

@@ -18,10 +18,10 @@ All `amr` subcommands MUST run outside restricted sandboxes (worktrees live at `
 | Command | Purpose |
 |---|---|
 | `amr doctor [--probe start-plan] [--json]` | List configured executors, verify CLI `--help` contracts & ZCode fingerprint, and optionally probe headless Start Plan routing |
-| `amr run --spec <path>` | Validate spec, check overlap, create worktree, run executor, evaluate guardrails |
+| `amr run --spec <path>` | Validate spec (rejects nested `pwsh -Command`), check overlap, create worktree & `worktree_links`, run preflight `test` baseline, run executor, evaluate guardrails |
 | `amr retry <id> --feedback <file> [--executor <name>]` | Rework in the same worktree (resumes session if same executor & session id parsed; forces new session when switching `--executor`) |
-| `amr report <id> [--diff [path...]] [--json]` | Layer 1 (~30-line summary) or Layer 2 (per-file diff, 8KB default cap, excludes lockfiles/build artifacts) |
-| `amr merge <id> [--force]` | Stage only `allowed_paths`, merge latest base branch in worktree, re-run tests, squash-merge to main, log to `merge.log`, clean worktree/branch |
+| `amr report <id> [--diff [path...]] [--json]` | Layer 1 (~30-line summary incl. `BASELINE:` and `gate`) or Layer 2 (per-file diff, 8KB default cap, excludes lockfiles/build artifacts) |
+| `amr merge <id> [--ack-gate <reason>] [--force]` | Stage only `allowed_paths`, require `--ack-gate` if `gate=WARN`, merge latest base branch in worktree, re-run tests, squash-merge to main, log to `merge.log`, safely unlink `worktree_links` then clean worktree/branch |
 | `amr discard <id> --yes` | Export full backup patch (`discarded.patch`) then delete worktree and branch |
 | `amr status [--json]` | Show all tasks, lifecycle (`RUNNING`/`ACTIVE`/`MERGED`/`DISCARDED`), live progress (phase/iter/files/tokens), and guardrail status |
 | `amr watch <id> [--follow] [--json]` | Inspect live progress snapshot and event timeline of a task (`--follow` streams updates until completion) |
@@ -67,7 +67,12 @@ max_timeout_sec: 0
 
 - `id`: `^[a-z0-9._-]+$`, unique across existing `.git/amr/tasks/`.
 - `allowed_paths`: non-empty, narrow relative globs. Never use `**`, `*`, `/`, or `..`.
-- `test`: executable test command string, or `{ none: "<explicit justification>" }`. Without an executable test, the highest possible status is `UNVERIFIED`.
+- `test`: executable test command string, YAML `|` multiline script block (executed via a temp `.ps1`/`.sh` with `pwsh -File` / `sh` so `$var` is never swallowed by outer quotes), or `{ none: "<explicit justification>" }`. **Never wrap `test` with `pwsh -Command` / `powershell -c`** — `amr` already runs `test` in `pwsh` and rejects nested `-Command` wrappers with exit `2` (`pwsh -File <script.ps1>` is allowed). Without an executable test, the highest possible status is `UNVERIFIED`.
+- `preflight`: optional boolean (default `true`). Before starting the executor on `amr run`, `amr` runs `spec.test` once in the fresh worktree (after mounting `worktree_links`):
+  - **Runner broken** (missing interpreter/module, shell syntax error, timeout, or `pytest exit=4` outside `allowed_paths`) → safely cleans the empty worktree and exits `2` (**zero tokens spent**). Note: TDD missing test files inside `allowed_paths` are automatically exempted as normal baseline `FAIL`.
+  - **Baseline `FAIL`** → recorded in `BASELINE:` and dispatched normally (final verdict still requires `exit 0` for `PASS`).
+  - **Baseline `PASS`** → dispatched normally; final passing test is tagged `already green at base` so Antigravity verifies new assertions were added.
+- `worktree_links` (repo `.amr.yaml` or global `executors.yaml`): optional list of relative untracked dependency directories (e.g., `[backend/.venv, frontend/node_modules]`). `amr` mounts them as directory junctions (`mklink /J` / symlink) into each worktree, writes `.git/info/exclude`, rejects overlap with `allowed_paths` (exit `2`), warns (`LINKED-ENV WARN`) if mutated during execution, and **unlinks the junction node itself before any worktree removal** so main-repo environments remain intact.
 - `timeout_sec`: soft observation threshold in seconds (default `1800`).
 - `max_timeout_sec`: optional hard timeout ceiling in seconds. `0` means **no hard cap** (wait for natural completion; default for `zcode` CLI). Positive integers must be `>= timeout_sec`.
 - `toolsearch_mode`: optional ZCode passthrough (`auto` | `native` | `local` | `off`; default `auto` for `zcode`).
@@ -82,15 +87,18 @@ max_timeout_sec: 0
 - **Do NOT poll** `amr status` or run `sleep` loops while waiting.
 
 ### 4. Two-Layer Low-Token Review
-1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS`, `OUT-OF-SCOPE`, `CHANGED`, `EXECUTION TIMELINE` including `mcp`, `tokens`, `auto_closed=turn.completed`, `OBSERVER_BLIND`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`).
+1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS` including `gate`, `BASELINE:`, `OUT-OF-SCOPE`, `GATE LOOSENED WARN`, `CHANGED`, `EXECUTION TIMELINE` including `mcp`, `tokens`, `auto_closed=turn.completed`, `OBSERVER_BLIND`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`).
 2. Inspect Layer 2 only for files that warrant code review: `amr report <id> --diff src/auth/login.js` (for `PASS_RECOVERED`, inspect the **full diff** of all changed files).
 3. If `OBSERVER_BLIND` appears in the report or `amr watch <id>`, run `amr doctor` to check ZCode version fingerprint drift and log format compatibility.
 4. Do NOT dump `.git/amr/tasks/<id>/raw.log` into context unless the summary cannot explain a crash.
 
 ### 5. Act on the Verdict (Hard Rules)
 - **`PASS` (and spot-check clean):**
-  - If `main-repo=WARN` appears (main workspace files changed while running), tell the user what changed and confirm the main working tree is clean before running `amr merge <id>`.
+  - If `main-repo=WARN` appears (main workspace files or `LINKED-ENV WARN` shared directories changed while running), tell the user what changed and confirm the main working tree is clean before running `amr merge <id>`.
+  - If `BASELINE: PASS` / `already green at base` appears, spot-check the test diff to verify the executor actually added/updated meaningful assertions rather than leaving a no-op test.
   - Run `amr merge <id>`. It re-merges the latest base branch in the worktree and re-runs tests before touching the base branch.
+- **`gate=WARN` (Gate Loosening Detected — deleted test file, added `skip`/`xfail`/`only`/`todo`, or modified test config/script):**
+  - **MANDATORY FULL DIFF REVIEW & COUNTERSIGN BEFORE MERGE:** `amr merge <id>` rejects merging `gate=WARN` with exit `2` unless `--ack-gate "<reason>"` (or `--force`) is supplied. Antigravity **MUST NOT** pass `--ack-gate` blindly: first run `amr report <id> --diff <hit files...>` to inspect the full diff of every flagged file. If the executor weakened tests to fake a green run, reject and `amr retry`; only if the change is genuinely justified, run `amr merge <id> --ack-gate "<concise verified reason>"` (recorded in the merge commit `Gate-Ack:` trailer and `.git/amr/merge.log`).
 - **`PASS_RECOVERED` (process timed out or exited abnormally, yet in-scope changes & tests passed — exit code `0`):**
   - **MANDATORY FULL DIFF REVIEW BEFORE MERGE:** `amr merge <id>` permits merging `PASS_RECOVERED` without `--force`, but because the process terminated abnormally, code may be incomplete or only passing weak tests. Always inspect the full diff (`amr report <id> --diff`) across all changed files first. Only run `amr merge <id>` after confirming the implementation is complete and sound; otherwise write feedback and run `amr retry <id> --feedback <file>`.
 - **`PAUSED_QUOTA` (exit code `4` — 5h/weekly quota exhausted or rate-limited):**
@@ -112,16 +120,22 @@ max_timeout_sec: 0
 
 ## Common Mistakes & Red Flags
 
-| Rationalization / Mistake | Why It Violates the Contract |
-|---|---|
-| "Let me use `allowed_paths: ['**']` to avoid scope errors" | Defeats isolation; `amr` rejects overbroad globs with exit `2`. Always scope to exact directories/files. |
-| "Let me poll `amr status` every 10s to see if it finished" | Wastes tokens and turns. Background `run_command` wakes you automatically upon completion. |
-| "This attempt failed badly, I'll just `amr discard <id> --yes` and restart" | Destructive action without user consent. Always ask the user before running `amr discard`. |
-| "Retries hit 3, let me run a new task `id-v2` to keep trying" | Hides an unresolvable loop from the user. Stop and escalate to the user at retry limit. |
-| "Tests failed on a minor thing, let me pass `--force` to merge anyway" | Bypasses deterministic guardrails. Never use `--force` without explicit user permission. |
-| "It returned `PASS_RECOVERED` with exit 0, so I'll run `amr merge` directly" | The process exited abnormally; code may be half-written or passing only weak assertions. Always review the complete diff before merging `PASS_RECOVERED`. |
-| "Let me launch 4 parallel headless tasks in the same repo with vague specs" | Exceeds the `<= 2` concurrency cap, causes CPU/IO/rate-limit contention, and triggers dozens of exploratory turns. Batch at `<= 2` concurrent tasks and provide exact signatures/reference paths. |
-| "Let me read the entire `raw.log` to check what the executor did" | Blows up context tokens. Use `amr report <id>` then targeted `amr report <id> --diff <path>`. |
-| "BigModel hit 5h limit (exit 4), let me silently switch to `kimi` / DeepSeek so the task finishes" | Spends paid API credits without consent. Stop, report preserved worktree progress, and ask the user (unless `on_quota_fallback` was explicitly enabled). |
-| "Let me pack a 10+ file multi-layer feature into one headless `zcode` spec" | Even with `max_timeout_sec: 0` and live observation, oversized multi-layer tasks cause excessive turns, merge risk, and quota burn. Split into disjoint `<= 3–5` file specs (max 2 concurrent) or hand off to ZCode Desktop. |
-| "Let me configure `account:bigmodel-start-plan` for headless `amr run` without probing" | Headless Start Plan availability depends on ZCode version and standalone credentials; without verification it may silently fall back to a paid pool. Run `amr doctor --probe start-plan` first, and hand off to ZCode Desktop whenever it reports `UNAVAILABLE`. |
+> Every rule upgraded from `prose only` to deterministic enforcement MUST include a real failure regression fixture under `test/fixtures/specs/`. Rows marked `prose only` represent the explicit backlog for future Shift-Left hardening.
+
+| Rationalization / Mistake | Why It Violates the Contract | Enforced By |
+|---|---|---|
+| "Let me use `allowed_paths: ['**']` to avoid scope errors" | Defeats isolation; `amr` rejects overbroad globs with exit `2`. Always scope to exact directories/files. | `spec validator` |
+| "Let me wrap `test:` with `pwsh -NoProfile -Command \"$x=...\"`" | Outer `pwsh -Command` expands `$x` to empty string and breaks the test command. Write the command directly or use a YAML `|` multiline block (`pwsh -File` is also allowed). | `spec validator` |
+| "The repo has an untracked `.venv` / `node_modules`; let me just run `amr run` and hope the test finds it" | Isolated worktrees lack untracked deps and burn executor tokens before failing `test`. Declare `worktree_links` in `.amr.yaml`; `preflight` blocks broken runners at exit `2` before starting the executor. | `preflight` |
+| "Let me include a `worktree_links` directory in `allowed_paths` so the executor can install packages" | Shared junctions point to the main repo; mutating them breaks isolation and contaminates sibling tasks. | `cli gate` + `guardrail` (`LINKED-ENV WARN`) |
+| "Report shows `gate=WARN`, let me pass `--ack-gate ok` immediately to merge" | Defeats anti-sandbagging countersign. Always inspect the full diff of every flagged file via `amr report <id> --diff ...` before writing a verified `--ack-gate` reason (or retry if tests were weakened). | `cli gate` (blocks bare merge) + `prose only` (diff review depth) |
+| "Let me poll `amr status` every 10s to see if it finished" | Wastes tokens and turns. Background `run_command` wakes you automatically upon completion. | `prose only` |
+| "This attempt failed badly, I'll just `amr discard <id> --yes` and restart" | Destructive action without user consent. Always ask the user before running `amr discard`. | `cli gate` (`--yes` flag) + `prose only` (user consent) |
+| "Retries hit 3, let me run a new task `id-v2` to keep trying" | Hides an unresolvable loop from the user. Stop and escalate to the user at retry limit. | `cli gate` (same id) + `prose only` (new id bypass) |
+| "Tests failed on a minor thing, let me pass `--force` to merge anyway" | Bypasses deterministic guardrails. Never use `--force` without explicit user permission. | `cli gate` (`--force` flag) + `prose only` (user consent) |
+| "It returned `PASS_RECOVERED` with exit 0, so I'll run `amr merge` directly" | The process exited abnormally; code may be half-written or passing only weak assertions. Always review the complete diff before merging `PASS_RECOVERED`. | `guardrail` (prominent notice) + `prose only` (diff review) |
+| "Let me launch 4 parallel headless tasks in the same repo with vague specs" | Exceeds the `<= 2` concurrency cap, causes CPU/IO/rate-limit contention, and triggers dozens of exploratory turns. Batch at `<= 2` concurrent tasks and provide exact signatures/reference paths. | `cli gate` (path overlap) + `prose only` (concurrency cap) |
+| "Let me read the entire `raw.log` to check what the executor did" | Blows up context tokens. Use `amr report <id>` then targeted `amr report <id> --diff <path>`. | `prose only` |
+| "BigModel hit 5h limit (exit 4), let me silently switch to `kimi` / DeepSeek so the task finishes" | Spends paid API credits without consent. Stop, report preserved worktree progress, and ask the user (unless `on_quota_fallback` was explicitly enabled). | `guardrail` (exits 4 & preserves worktree) + `prose only` (pool consent) |
+| "Let me pack a 10+ file multi-layer feature into one headless `zcode` spec" | Even with `max_timeout_sec: 0` and live observation, oversized multi-layer tasks cause excessive turns, merge risk, and quota burn. Split into disjoint `<= 3–5` file specs (max 2 concurrent) or hand off to ZCode Desktop. | `prose only` |
+| "Let me configure `account:bigmodel-start-plan` for headless `amr run` without probing" | Headless Start Plan availability depends on ZCode version and standalone credentials; without verification it may silently fall back to a paid pool. Run `amr doctor --probe start-plan` first, and hand off to ZCode Desktop whenever it reports `UNAVAILABLE`. | `guardrail` (`model-route` FAIL on fallback) + `prose only` (pre-probe) |

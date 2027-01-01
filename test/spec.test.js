@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseAndValidateSpec } from '../src/spec.js';
 import { EXIT_VALIDATION } from '../src/errors.js';
 
-const EXECUTORS = new Set(['glm', 'kimi', 'kimi-think']);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SPEC_FIXTURES = path.join(__dirname, 'fixtures', 'specs');
+const EXECUTORS = new Set(['glm', 'glm-high', 'kimi', 'kimi-think']);
 
 test('parses valid spec with defaults', () => {
   const md = `---
@@ -127,4 +132,100 @@ test('rejects missing frontmatter, invalid id, unknown executor, empty/overbroad
       `case failed: ${c.name}`
     );
   }
+});
+
+test('supports preflight boolean field (default true) and rejects non-boolean', () => {
+  const mdDefault = `---
+id: pf-default
+executor: glm
+allowed_paths:
+  - src/**
+test: npm test
+---
+body
+`;
+  assert.equal(parseAndValidateSpec(mdDefault, EXECUTORS).preflight, true);
+
+  const mdFalse = `---
+id: pf-false
+executor: glm
+allowed_paths:
+  - src/**
+test: npm test
+preflight: false
+---
+body
+`;
+  assert.equal(parseAndValidateSpec(mdFalse, EXECUTORS).preflight, false);
+
+  const mdInvalid = `---
+id: pf-bad
+executor: glm
+allowed_paths:
+  - src/**
+test: npm test
+preflight: "false"
+---
+body
+`;
+  assert.throws(
+    () => parseAndValidateSpec(mdInvalid, EXECUTORS),
+    (err) => err.exitCode === EXIT_VALIDATION && /preflight/.test(err.message)
+  );
+});
+
+test('rejects nested pwsh/powershell -Command in test (including real frontend fixtures) with actionable fix', () => {
+  const real1 = fs.readFileSync(path.join(SPEC_FIXTURES, 'real-nested-pwsh-frontend-1.md'), 'utf8');
+  const real2 = fs.readFileSync(path.join(SPEC_FIXTURES, 'real-nested-pwsh-frontend-2.md'), 'utf8');
+
+  for (const [label, md] of [
+    ['real-nested-pwsh-frontend-1', real1],
+    ['real-nested-pwsh-frontend-2', real2],
+    [
+      'powershell.exe -c',
+      "---\nid: t-ps-c\nexecutor: glm\nallowed_paths: [src/**]\ntest: powershell.exe -c \"$x=1; exit 0\"\n---\nbody\n",
+    ],
+    [
+      'pwsh -EncodedCommand',
+      "---\nid: t-ps-ec\nexecutor: glm\nallowed_paths: [src/**]\ntest: pwsh -EncodedCommand ZQBjAGgAbwA=\n---\nbody\n",
+    ],
+  ]) {
+    assert.throws(
+      () => parseAndValidateSpec(md, EXECUTORS),
+      (err) =>
+        err.exitCode === EXIT_VALIDATION &&
+        /test/.test(err.message) &&
+        /YAML|多行|直接写/.test(err.message),
+      `expected nested pwsh rejection for ${label}`
+    );
+  }
+});
+
+test('allows pwsh -File and multiline YAML block scalar in test', () => {
+  const mdFile = `---
+id: t-ps-file
+executor: glm
+allowed_paths:
+  - src/**
+test: pwsh -NoProfile -File tools/run-tests.ps1
+---
+body
+`;
+  const s1 = parseAndValidateSpec(mdFile, EXECUTORS);
+  assert.equal(s1.test.command, 'pwsh -NoProfile -File tools/run-tests.ps1');
+
+  const mdMultiline = `---
+id: t-multiline
+executor: glm
+allowed_paths:
+  - src/**
+test: |
+  $fe = 'app/frontend'
+  Write-Output "target=$fe"
+---
+body
+`;
+  const s2 = parseAndValidateSpec(mdMultiline, EXECUTORS);
+  assert.match(s2.test.command, /\$fe = 'app\/frontend'/);
+  assert.match(s2.test.command, /\n/);
 });

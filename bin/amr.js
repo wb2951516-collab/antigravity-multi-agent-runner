@@ -15,7 +15,7 @@ Usage:
   amr run --spec <path>
   amr retry <id> --feedback <file> [--executor <name>]
   amr report <id> [--diff [path...]] [--max-bytes <n>] [--json]
-  amr merge <id> [--force]
+  amr merge <id> [--ack-gate <reason>] [--force]
   amr discard <id> --yes
   amr status [--json]
   amr watch <id> [--follow] [--json]
@@ -66,10 +66,11 @@ function parseCliArgs(argv) {
       tok === '--feedback' ||
       tok === '--executor' ||
       tok === '--max-bytes' ||
-      tok === '--probe'
+      tok === '--probe' ||
+      tok === '--ack-gate'
     ) {
       collectingDiffPaths = false;
-      const key = tok === '--max-bytes' ? 'maxBytes' : tok.slice(2);
+      const key = tok === '--max-bytes' ? 'maxBytes' : tok === '--ack-gate' ? 'ackGate' : tok.slice(2);
       const next = argv[i + 1];
       if (next === undefined || next.startsWith('--')) {
         throw new AmrError(`选项 ${tok} 缺少参数值`, EXIT_VALIDATION);
@@ -81,7 +82,7 @@ function parseCliArgs(argv) {
       const eq = tok.indexOf('=');
       const rawKey = tok.slice(2, eq);
       const val = tok.slice(eq + 1);
-      const key = rawKey === 'max-bytes' ? 'maxBytes' : rawKey;
+      const key = rawKey === 'max-bytes' ? 'maxBytes' : rawKey === 'ack-gate' ? 'ackGate' : rawKey;
       options[key] = key === 'maxBytes' ? Number.parseInt(val, 10) : val;
     } else if (tok.startsWith('-')) {
       throw new AmrError(`未知选项: ${tok}`, EXIT_VALIDATION);

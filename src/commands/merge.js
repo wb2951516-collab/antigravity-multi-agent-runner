@@ -22,7 +22,7 @@ import {
 
 export async function cmdMerge(taskId, options, cwd = process.cwd()) {
   if (!taskId) {
-    throw new AmrError('缺少必填参数 <id>（用法：amr merge <id> [--force]）', EXIT_VALIDATION);
+    throw new AmrError('缺少必填参数 <id>（用法：amr merge <id> [--ack-gate <reason>] [--force]）', EXIT_VALIDATION);
   }
 
   const repoRoot = getRepoRoot(cwd);
@@ -45,6 +45,17 @@ export async function cmdMerge(taskId, options, cwd = process.cwd()) {
   if (!isMergeableStatus && !options.force) {
     throw new AmrError(
       `任务 "${taskId}" 当前报告状态为 ${runState.status}（非 PASS/PASS_RECOVERED）。请修复后重试，或确认风险后使用 --force`,
+      EXIT_VALIDATION
+    );
+  }
+  const gateCheck = runState.latestReport?.checks?.gate || null;
+  const ackGate = typeof options.ackGate === 'string' ? options.ackGate.trim() : '';
+  if (gateCheck?.status === 'WARN' && !options.force && !ackGate) {
+    const hitFiles = [...new Set((gateCheck.hits || []).map((h) => h.file).filter(Boolean))];
+    const diffCmd =
+      hitFiles.length > 0 ? `amr report ${taskId} --diff ${hitFiles.join(' ')}` : `amr report ${taskId} --diff`;
+    throw new AmrError(
+      `任务 "${taskId}" 触发门禁放松告警 (gate=WARN, 命中文件: ${hitFiles.join(', ') || '(见报告)'})。请先运行 "${diffCmd}" 审核完整 diff，确认无误后传入 --ack-gate "<会签理由>" 合并`,
       EXIT_VALIDATION
     );
   }
@@ -125,16 +136,21 @@ export async function cmdMerge(taskId, options, cwd = process.cwd()) {
     }
 
     const checks = runState.latestReport?.checks || {};
-    const checksSummary = [
+    const checksParts = [
       `scope=${checks.scope?.status || 'N/A'}`,
       `main-repo=${checks.mainRepo?.status || 'N/A'}`,
       `test=${checks.test?.status || 'N/A'}`,
       `timeout=${checks.timeout?.status || 'N/A'}`,
       `executor=${checks.executor?.status || 'N/A'}`,
-    ].join(' | ');
+    ];
+    if (checks.gate?.status) {
+      checksParts.push(`gate=${checks.gate.status}`);
+    }
+    const checksSummary = checksParts.join(' | ');
 
     const attemptsCount = runState.attempts?.length || 1;
     const statusNote = runState.status === 'PASS_RECOVERED' ? '\nStatus: PASS_RECOVERED' : '';
+    const gateAckNote = ackGate ? `\nGate-Ack: ${ackGate}` : '';
     const forceNote = options.force && !isMergeableStatus ? '\nForced: true' : '';
     const commitMsg = [
       `amr(${taskId}): merge task`,
@@ -142,23 +158,28 @@ export async function cmdMerge(taskId, options, cwd = process.cwd()) {
       `Task-Id: ${taskId}`,
       `Executor: ${runState.executor}`,
       `Attempts: ${attemptsCount}`,
-      `Checks: ${checksSummary}${statusNote}${forceNote}`,
+      `Checks: ${checksSummary}${statusNote}${gateAckNote}${forceNote}`,
     ].join('\n');
 
     runGit(repoRoot, ['-c', 'commit.gpgsign=false', 'commit', '-m', commitMsg]);
     const newMainSha = getHeadSha(repoRoot);
 
-    // 写入 merge.log 供其他并行任务的 main-repo 护栏核对（§12-1）
-    appendMergeLog(repoRoot, {
+    // 写入 merge.log 供其他并行任务的 main-repo 护栏核对（§12-1）及 gate 会签留痕
+    const mergeLogEntry = {
       taskId,
       ref: `refs/heads/${runState.baseBranch}`,
       oldSha: oldMainSha,
       newSha: newMainSha,
       mergedAt: new Date().toISOString(),
-    });
+    };
+    if (ackGate || (gateCheck?.hits && gateCheck.hits.length > 0)) {
+      mergeLogEntry.ackGate = ackGate || null;
+      mergeLogEntry.gateHits = gateCheck?.hits || [];
+    }
+    appendMergeLog(repoRoot, mergeLogEntry);
 
     // Step 5: 删除 worktree 和分支，保留状态目录
-    removeWorktreeAndBranch(repoRoot, wt, runState.branch);
+    removeWorktreeAndBranch(repoRoot, wt, runState.branch, runState.worktreeLinks || []);
     runState.lifecycle = 'MERGED';
     runState.mergedCommit = newMainSha;
     runState.mergedAt = new Date().toISOString();

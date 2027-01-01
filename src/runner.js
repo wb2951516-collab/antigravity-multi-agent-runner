@@ -3,14 +3,18 @@ import path from 'node:path';
 import { EXIT_GUARDRAIL, EXIT_OK, EXIT_QUOTA, EXIT_TIMEOUT } from './errors.js';
 import { buildExecutorInvocation } from './config.js';
 import {
+  diffLinkedEnvSnapshots,
   ensureInfoExclude,
+  getDiffForPaths,
   getDiffStatIncludingNew,
+  getWorktreeChangeStatuses,
   getWorktreeChangedFiles,
+  snapshotLinkedEnv,
   snapshotRefs,
   snapshotStatus,
 } from './git.js';
 import { checkScope } from './glob.js';
-import { evaluateGuardrails, evaluateMainRepo } from './guardrails.js';
+import { detectGateLoosening, evaluateGuardrails, evaluateMainRepo } from './guardrails.js';
 import { detectQuotaExhaustion, parseExecutorOutput } from './parser.js';
 import { runCommandWithTimeout, runShellTest } from './process.js';
 import { renderReportMarkdown } from './report.js';
@@ -79,6 +83,14 @@ export async function executeAttempt({
   if (invocation.cliName === 'zcode' && invocation.leanHeadless && !effectiveIgnoredArtifacts.includes('.zcode/')) {
     effectiveIgnoredArtifacts.push('.zcode/');
   }
+  const linkExcludes = Array.isArray(runState.worktreeLinkExcludes)
+    ? runState.worktreeLinkExcludes
+    : (runState.worktreeLinks || []).flatMap((p) => [p, `${p}/`]);
+  for (const pat of linkExcludes) {
+    if (!effectiveIgnoredArtifacts.includes(pat)) {
+      effectiveIgnoredArtifacts.push(pat);
+    }
+  }
 
   // 确保 .amr/ 与该 CLI 声明的副产物目录写入仓库共享的 info/exclude
   ensureInfoExclude(repoRoot, '.amr/');
@@ -86,9 +98,10 @@ export async function executeAttempt({
     ensureInfoExclude(repoRoot, pat);
   }
 
-  // 主仓库执行前快照 & worktree 执行前快照（用于区分续跑失败前是否已有新改动）
+  // 主仓库执行前快照 & worktree 执行前快照 & 共享联接目录只读基线指纹
   const beforeRefs = snapshotRefs(repoRoot);
   const beforeStatus = snapshotStatus(repoRoot);
+  const beforeLinkedEnv = snapshotLinkedEnv(repoRoot, runState.worktreeLinks || []);
   const wtStatusBeforeExec = snapshotStatus(runState.worktreePath);
 
   // 标记运行中状态并落盘
@@ -392,6 +405,8 @@ export async function executeAttempt({
   // 主仓库执行后快照与校验（§12-1）
   const afterRefs = snapshotRefs(repoRoot);
   const afterStatus = snapshotStatus(repoRoot);
+  const afterLinkedEnv = snapshotLinkedEnv(repoRoot, runState.worktreeLinks || []);
+  const linkedEnvWarnings = diffLinkedEnvSnapshots(beforeLinkedEnv, afterLinkedEnv);
   const mergeLog = readMergeLog(repoRoot);
   const knownTaskIds = new Set(listAllTasks(repoRoot).map((t) => t.id));
   knownTaskIds.add(spec.id);
@@ -403,6 +418,17 @@ export async function executeAttempt({
     afterStatus,
     mergeLog,
     knownTaskIds,
+  });
+  if (linkedEnvWarnings.length > 0) {
+    mainRepo.workspaceWarnings = [...mainRepo.workspaceWarnings, ...linkedEnvWarnings];
+  }
+
+  // 门禁放松确定性扫描（删除测试文件 / 新增 skip·xfail·only / 修改测试配置）
+  const fullDiffText = getDiffForPaths(runState.worktreePath, [], runState.baseSha);
+  const worktreeStatusEntries = getWorktreeChangeStatuses(runState.worktreePath, runState.baseSha);
+  const gateCheck = detectGateLoosening({
+    diffText: fullDiffText,
+    statusEntries: worktreeStatusEntries,
   });
 
   // 护栏综合判定
@@ -424,6 +450,8 @@ export async function executeAttempt({
     completedGracefullyAfterTurn: Boolean(execRes.completedGracefullyAfterTurn),
     testSpec: spec.test,
     testResult,
+    baselineTest: runState.baselineTest || null,
+    gateCheck,
     expectedModel,
     actualModel,
     quota,
@@ -495,6 +523,7 @@ export async function executeAttempt({
     attempt: attemptNumber,
     status: guardrails.status,
     checks: guardrails.checks,
+    baselineTest: runState.baselineTest || null,
     inScope: guardrails.inScope,
     outOfScope: guardrails.outOfScope,
     ignoredFiles: guardrails.ignoredFiles,

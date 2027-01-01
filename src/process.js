@@ -1,9 +1,30 @@
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EXIT_TIMEOUT } from './errors.js';
 
 const MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
+const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
+let GB_FALLBACK_DECODER = null;
+try {
+  GB_FALLBACK_DECODER = new TextDecoder('gb18030');
+} catch {
+  GB_FALLBACK_DECODER = null;
+}
+
+export function decodeOutputBuffer(buf) {
+  if (!buf || buf.length === 0) return '';
+  try {
+    return UTF8_STRICT_DECODER.decode(buf);
+  } catch {
+    if (process.platform === 'win32' && GB_FALLBACK_DECODER) {
+      return GB_FALLBACK_DECODER.decode(buf);
+    }
+    return buf.toString('utf8');
+  }
+}
 
 export function killProcessTree(pid) {
   if (!pid) return;
@@ -108,8 +129,8 @@ export function runCommandWithTimeout({
       if (timer) clearTimeout(timer);
       if (poller) clearInterval(poller);
       const durationSec = Number(((Date.now() - startMs) / 1000).toFixed(2));
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      const stdout = decodeOutputBuffer(Buffer.concat(stdoutChunks));
+      const stderr = decodeOutputBuffer(Buffer.concat(stderrChunks));
       const done = () =>
         resolve({
           exitCode,
@@ -253,8 +274,38 @@ export function runCommandWithTimeout({
 
 export const MIN_TEST_TIMEOUT_SEC = 30;
 
-export function runShellTest(testCommand, cwd, timeoutSec, { minTimeoutSec = MIN_TEST_TIMEOUT_SEC } = {}) {
+export async function runShellTest(testCommand, cwd, timeoutSec, { minTimeoutSec = MIN_TEST_TIMEOUT_SEC } = {}) {
   const effectiveTimeoutSec = Math.max(minTimeoutSec, Number(timeoutSec) || 0);
+  const isMultiline = /\r?\n/.test(String(testCommand || ''));
+
+  if (isMultiline) {
+    const isWin = process.platform === 'win32';
+    const ext = isWin ? 'ps1' : 'sh';
+    const tmpName = `amr-test-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const tmpPath = path.join(os.tmpdir(), tmpName);
+    fs.writeFileSync(tmpPath, String(testCommand), 'utf8');
+    try {
+      if (isWin) {
+        return await runCommandWithTimeout({
+          cmd: 'pwsh',
+          args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmpPath],
+          cwd,
+          timeoutSec: effectiveTimeoutSec,
+        });
+      }
+      return await runCommandWithTimeout({
+        cmd: 'sh',
+        args: [tmpPath],
+        cwd,
+        timeoutSec: effectiveTimeoutSec,
+      });
+    } finally {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {}
+    }
+  }
+
   if (process.platform === 'win32') {
     return runCommandWithTimeout({
       cmd: 'pwsh',

@@ -2,6 +2,12 @@
 # 请将下列 <...> 占位符替换为你本机的实际路径
 max_retries: 3
 
+# 推荐在具体业务仓库根目录的 .amr.yaml 中声明未跟踪运行依赖目录（以只读目录联接挂载到隔离 worktree，
+# 并在清理 worktree 前安全卸载联接本身，不删主仓内容；严禁与任务 allowed_paths 重叠）：
+# worktree_links:
+#   - backend/.venv
+#   - frontend/node_modules
+
 clis:
   zcode:
     cmd: [node, '<ZCODE_INSTALL_DIR>\resources\glm\zcode.cjs']

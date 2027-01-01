@@ -8,10 +8,14 @@
 
 ## 核心特性
 
-- **工作树物理隔离**：每个任务运行在 `<repo>.amr-wt/<id>`（分支 `amr/<id>`），`.amr/` 与声明的 CLI 副产物目录（含 `lean_headless` 生成的临时 `.zcode/`）自动写入共享 `.git/info/exclude`。
+- **工作树物理隔离与只读依赖联接（`worktree_links`）**：每个任务运行在 `<repo>.amr-wt/<id>`（分支 `amr/<id>`），`.amr/` 与声明的 CLI 副产物目录（含 `lean_headless` 生成的临时 `.zcode/`）自动写入共享 `.git/info/exclude`。支持在 `.amr.yaml` 声明 `worktree_links`（如 `.venv`、`node_modules`），建 worktree 时以目录联接（Windows Junction / POSIX symlink）链向主仓并自动排除，拒绝与 `allowed_paths` 重叠，执行期间若被改动报 `LINKED-ENV WARN`，**清理 worktree 前先安全卸载联接节点本身**，杜绝穿透误删主仓依赖。
+- **派发前 `test` 预检、基线记录与多行脚本**：
+  - `spec` 校验器直接拒绝以 `pwsh`/`powershell -Command` 开头的嵌套包装（防外层引号吞 `$var`，`pwsh -File` 放行），并原生支持 YAML `|` 多行 `test` 脚本块（自动写临时 `.ps1`/`.sh` 以 `-File` 执行后清理）；
+  - `preflight` 默认开启（任务书可设 `preflight: false` 关闭）：建好 worktree 并挂好联接后、启动执行端前先跑一次 `spec.test`——命令/解释器跑不起来直接清理空 worktree 并以 `exit 2` 拒绝派发（零额度消耗；TDD 待新建测试文件在 `allowed_paths` 内自动豁免为基线失败）；base 上失败或已绿均写入报告 `BASELINE:` 行，base 已绿时最终通过会标注 `already green at base`（最终 `PASS` 仍要求 `exit 0`）。
 - **结果导向确定性护栏（不交给模型猜）**：
   - `scope`：所有修改/新增/删除文件（含 `.env` 等未跟踪文件）必须落在任务书 `allowed_paths` 内；
-  - `main-repo`：主仓库 ref 变更必须能对应 `.git/amr/merge.log` 的合法合并链，主工作区改动列为 `WARN` 不误阻断；
+  - `main-repo`：主仓库 ref 变更必须能对应 `.git/amr/merge.log` 的合法合并链，主工作区改动或共享联接改动列为 `WARN` 不误阻断；
+  - `gate`（防门禁放松）：自动检测删除测试文件、新增 `skip`/`xfail`/`only`/`todo` 标记、修改测试配置/入口脚本（含 `pyproject.toml` pytest 段与 `package.json` test 脚本）；命中后标 `gate=WARN` 并要求 `amr merge <id> --ack-gate "<理由>"` 主脑审阅完整 diff 后会签（写入 commit `Gate-Ack:` 与 `merge.log`）；
   - `model-route`：对声明 `zcode_model` 的 ZCode 档位，动态注入临时只读配置快照（不改用户原配置）并在执行后按 `traceId` 核对实际命中的 `providerId/modelId`，杜绝静默回退烧错额度池；
   - `test` / `timeout` / `PASS_RECOVERED`：测试命令超时设保底时长；对 ZCode 默认不设硬超时（`max_timeout_sec: 0`），并在 `turn.completed` 后滞留超 15 秒时自动无损回收。即使进程超时或异常退出，只要 `allowed_paths` 内改动与测试全过，则判为 **`PASS_RECOVERED`**（退出码 `0`，允许合并但报告附显性 `RECOVERY NOTICE`，**合并前必须审核完整 diff**）。
 - **ZCode 实时观测、`OBSERVER_BLIND` 自检与版本指纹**：通过 `amr watch <id> [--follow]` 实时追踪阶段、轮次、工具调用、token 与事件时间线；启动后 45 秒未捕获任何日志事件自动触发 **`OBSERVER_BLIND`** 并退回“只等不杀”保护，避免误杀健康进程；自动记录 ZCode `cliVersion` 与入口文件 `sha256` 指纹，升级版本漂移时在 `amr doctor` 告警。
@@ -57,10 +61,10 @@ amr doctor
 
 | 命令 | 作用 |
 |---|---|
-| `amr run --spec <path>` | 校验任务书 → 路径冲突预检 → 建 worktree → 执行 → 护栏检查 → 输出报告 |
+| `amr run --spec <path>` | 校验任务书 → 路径冲突预检 → 建 worktree 与 `worktree_links` → 派发前 `test` 预检 → 执行 → 护栏检查 → 输出报告 |
 | `amr retry <id> --feedback <file> [--executor <name>]` | 同 worktree 返工；同执行端且有 session id 时自动续会话，换 `--executor` 强制开新会话 |
-| `amr report <id> [--diff [path...]] [--max-bytes <n>] [--json]` | 输出约 30 行摘要报告，或按文件输出带 8KB 截断与 lockfile 排除的 diff |
-| `amr merge <id> [--force]` | 仅提交 `allowed_paths` 内改动 → 在 worktree 合入最新基线分支并重跑测试 → squash 合并到主分支并记入 `merge.log` → 清理 worktree 与分支 |
+| `amr report <id> [--diff [path...]] [--max-bytes <n>] [--json]` | 输出约 30 行摘要报告（含 `BASELINE:` 与 `gate`），或按文件输出带 8KB 截断与 lockfile 排除的 diff |
+| `amr merge <id> [--ack-gate <reason>] [--force]` | 仅提交 `allowed_paths` 内改动（`gate=WARN` 须传 `--ack-gate` 会签）→ 在 worktree 合入最新基线分支并重跑测试 → squash 合并到主分支并记入 `merge.log` → 先安全卸载联接再清理 worktree 与分支 |
 | `amr discard <id> --yes` | 先将含新文件的完整改动导出到 `discarded.patch`，再删除 worktree 与分支 |
 | `amr status [--json]` | 列出当前仓库所有任务及其生命周期、实时进度与护栏状态 |
 | `amr watch <id> [--follow] [--json]` | 查看任务实时进度快照与事件时间线（`--follow` 持续流式跟踪直至任务结束） |

@@ -35,7 +35,7 @@ export async function cmdDiscard(taskId, options, cwd = process.cwd()) {
     patchBytes = Buffer.byteLength(patch, 'utf8');
   }
 
-  removeWorktreeAndBranch(repoRoot, runState.worktreePath, runState.branch);
+  removeWorktreeAndBranch(repoRoot, runState.worktreePath, runState.branch, runState.worktreeLinks || []);
   runState.lifecycle = 'DISCARDED';
   runState.discardedAt = new Date().toISOString();
   runState.updatedAt = new Date().toISOString();

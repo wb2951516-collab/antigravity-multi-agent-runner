@@ -7,6 +7,7 @@ const KNOWN_FIELDS = new Set([
   'executor',
   'allowed_paths',
   'test',
+  'preflight',
   'timeout_sec',
   'max_timeout_sec',
   'toolsearch_mode',
@@ -17,6 +18,8 @@ const KNOWN_FIELDS = new Set([
 const VALID_TOOLSEARCH_MODES = new Set(['auto', 'native', 'local', 'off']);
 const VALID_WORKFLOW_MODES = new Set(['disabled', 'onDemand', 'alwaysOn']);
 const ID_REGEX = /^[a-z0-9._-]+$/;
+const NESTED_PWSH_COMMAND_REGEX =
+  /^\s*(?:["']?)(?:pwsh|powershell)(?:\.exe)?(?:["']?)\b[^\r\n]*?\s(?:-Command|-c|-EncodedCommand|-ec)\b/i;
 
 function failValidation(field, reason, fix) {
   throw new AmrError(
@@ -122,14 +125,22 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
   let testSpec = { command: null, exemptReason: null };
   if (data.test !== undefined && data.test !== null) {
     if (typeof data.test === 'string') {
-      if (!data.test.trim()) {
+      const trimmedTest = data.test.trim();
+      if (!trimmedTest) {
         failValidation(
           'test',
           'test 不能为空白字符串',
           '填写可执行测试命令，或使用 test: { none: "<豁免理由>" }'
         );
       }
-      testSpec = { command: data.test.trim(), exemptReason: null };
+      if (NESTED_PWSH_COMMAND_REGEX.test(trimmedTest)) {
+        failValidation(
+          'test',
+          '禁止在 test 中嵌套调用 pwsh/powershell -Command（外层 pwsh 会提前展开 $var 导致语法或变量丢失错误）',
+          'amr 已在 pwsh 中执行 test，请直接写测试命令（去掉外层 pwsh -Command），或改用 YAML "|" 多行脚本块（调用脚本文件请用 pwsh -NoProfile -File <script.ps1>）'
+        );
+      }
+      testSpec = { command: trimmedTest, exemptReason: null };
     } else if (typeof data.test === 'object' && !Array.isArray(data.test)) {
       const keys = Object.keys(data.test);
       if (keys.length !== 1 || keys[0] !== 'none') {
@@ -154,6 +165,19 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
         '例如 test: "npm test -- auth" 或 test: { none: "纯文档变更" }'
       );
     }
+  }
+
+  // preflight（可选：boolean，默认 true；派发前在干净 worktree 预检 test 命令）
+  let preflight = true;
+  if (data.preflight !== undefined && data.preflight !== null) {
+    if (typeof data.preflight !== 'boolean') {
+      failValidation(
+        'preflight',
+        `preflight 必须是布尔值 true 或 false（当前值: ${JSON.stringify(data.preflight)}）`,
+        '设置为 true 或 false，或省略以默认开启派发前预检'
+      );
+    }
+    preflight = data.preflight;
   }
 
   // timeout_sec（可选，默认 1800；存在活跃监测时作为软观察阈值）
@@ -258,6 +282,7 @@ export function parseAndValidateSpec(markdown, availableExecutors) {
     executor,
     allowed_paths: normalizedPaths,
     test: testSpec,
+    preflight,
     timeout_sec: timeoutSec,
     max_timeout_sec: maxTimeoutSec,
     toolsearch_mode: toolsearchMode,
