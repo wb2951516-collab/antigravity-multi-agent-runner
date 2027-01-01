@@ -133,15 +133,29 @@ export function renderReportMarkdown({
   }
 
   if (telemetry) {
+    const toolsText =
+      telemetry.avgToolsPerCall && telemetry.avgToolsPerCall > 0
+        ? `tools=${telemetry.toolCallCount ?? 0} (${Number(telemetry.avgToolsPerCall).toFixed(2)}/call)`
+        : `tools=${telemetry.toolCallCount ?? 0}`;
     const tParts = [
       `phase=${telemetry.phase || 'unknown'}`,
       `iter=${telemetry.iteration ?? 0}`,
       `calls=${telemetry.modelCallsCompleted ?? 0}`,
       `max_call=${telemetry.maxModelCallSec ?? 0}s`,
-      `tools=${telemetry.toolCallCount ?? 0}`,
+      toolsText,
     ];
     if (telemetry.totalTokens > 0) {
-      tParts.push(`tokens=${formatTokensCompact(telemetry.totalTokens)}`);
+      if (
+        telemetry.totalInputTokens > 0 &&
+        telemetry.cacheHitPct !== null &&
+        telemetry.cacheHitPct !== undefined
+      ) {
+        tParts.push(
+          `tokens=${formatTokensCompact(telemetry.totalTokens)} (${telemetry.cacheHitPct}% cache, ${formatTokensCompact(telemetry.totalUncachedInputTokens)} new + ${formatTokensCompact(telemetry.totalOutputTokens)} out)`
+        );
+      } else {
+        tParts.push(`tokens=${formatTokensCompact(telemetry.totalTokens)}`);
+      }
     }
     if (telemetry.totalReasoningChars > 0) {
       tParts.push(`reasoning=${telemetry.totalReasoningChars} chars`);

@@ -87,7 +87,7 @@ max_timeout_sec: 0
 - **Do NOT poll** `amr status` or run `sleep` loops while waiting.
 
 ### 4. Two-Layer Low-Token Review
-1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS` including `gate`, `BASELINE:`, `OUT-OF-SCOPE`, `GATE LOOSENED WARN`, `CHANGED`, `EXECUTION TIMELINE` including `mcp`, `tokens`, `auto_closed=turn.completed`, `OBSERVER_BLIND`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`).
+1. Read Layer 1 first: `amr report <id>` (~30 lines: `STATUS`, `CHECKS` including `gate`, `BASELINE:`, `OUT-OF-SCOPE`, `GATE LOOSENED WARN`, `CHANGED`, `EXECUTION TIMELINE` including `mcp`, `tools/call`, `tokens` with `cache%` / `new` / `out` breakdown, `auto_closed=turn.completed`, `OBSERVER_BLIND`, failure tail <= 40 lines, executor final reply <= 600 chars, `SESSION`). Note: `amr` automatically injects a concise `.amr/WORKER_RULES.md` alongside `.amr/TASK_SPEC.md` in every worktree.
 2. Inspect Layer 2 only for files that warrant code review: `amr report <id> --diff src/auth/login.js` (for `PASS_RECOVERED`, inspect the **full diff** of all changed files).
 3. If `OBSERVER_BLIND` appears in the report or `amr watch <id>`, run `amr doctor` to check ZCode version fingerprint drift and log format compatibility.
 4. Do NOT dump `.git/amr/tasks/<id>/raw.log` into context unless the summary cannot explain a crash.

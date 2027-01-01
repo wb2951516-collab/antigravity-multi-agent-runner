@@ -136,7 +136,15 @@ export class ZCodeObserver {
       firstContentAtMs: null,
       totalTokens: 0,
       lastInputTokens: 0,
+      totalInputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalCacheWriteTokens: 0,
+      totalUncachedInputTokens: 0,
+      peakInputTokens: 0,
       totalOutputTokens: 0,
+      diagnosticsOutputTokens: 0,
+      toolCallSteps: 0,
+      totalModelEmittedTools: 0,
       totalReasoningChars: 0,
       mcpServerCount: null,
       mcpToolCount: null,
@@ -406,6 +414,31 @@ export class ZCodeObserver {
       return;
     }
 
+    if (ev === 'model.response.diagnostics') {
+      const inTok = Number(ctx.usageInputTokens) || 0;
+      const cacheR = Number(ctx.usageCacheReadTokens) || 0;
+      const cacheW = Number(ctx.usageCacheWriteTokens) || 0;
+      const outTok = Number(ctx.usageOutputTokens) || 0;
+      if (inTok > 0) {
+        this.state.totalInputTokens += inTok;
+        this.state.totalCacheReadTokens += cacheR;
+        this.state.totalCacheWriteTokens += cacheW;
+        this.state.totalUncachedInputTokens += Math.max(0, inTok - cacheR);
+        if (inTok > this.state.peakInputTokens) {
+          this.state.peakInputTokens = inTok;
+        }
+      }
+      if (outTok > 0) {
+        this.state.diagnosticsOutputTokens += outTok;
+      }
+      const emittedTools = Number(ctx.toolCallCount) || 0;
+      if (emittedTools > 0) {
+        this.state.toolCallSteps += 1;
+        this.state.totalModelEmittedTools += emittedTools;
+      }
+      return;
+    }
+
     if (ev === 'model.request.completed' && obj.module === 'core.runtime') {
       if (typeof ctx.totalTokens === 'number' && ctx.totalTokens > this.state.totalTokens) {
         this.state.totalTokens = ctx.totalTokens;
@@ -514,6 +547,16 @@ export class ZCodeObserver {
       ? Math.max(0, Math.round((nowMs - this.state.activeToolStartedAtMs) / 1000))
       : 0;
 
+    const cacheHitPct =
+      this.state.totalInputTokens > 0
+        ? Math.round((this.state.totalCacheReadTokens * 100) / this.state.totalInputTokens)
+        : null;
+    const avgToolsPerCall =
+      this.state.toolCallSteps > 0
+        ? Number((this.state.totalModelEmittedTools / this.state.toolCallSteps).toFixed(2))
+        : null;
+    const effectiveOutputTokens = this.state.diagnosticsOutputTokens || this.state.totalOutputTokens;
+
     return {
       sessionId: this.state.sessionId,
       traceId: this.state.traceId,
@@ -529,11 +572,18 @@ export class ZCodeObserver {
       maxModelCallSec: Math.round(Math.max(this.state.maxModelCallSec, currentCallElapsedSec)),
       currentCallElapsedSec,
       toolCallCount: this.state.toolCallCount,
+      avgToolsPerCall,
       activeToolName: this.state.activeToolName,
       activeToolElapsedSec,
       totalTokens: this.state.totalTokens,
       lastInputTokens: this.state.lastInputTokens,
-      totalOutputTokens: this.state.totalOutputTokens,
+      totalInputTokens: this.state.totalInputTokens,
+      totalCacheReadTokens: this.state.totalCacheReadTokens,
+      totalCacheWriteTokens: this.state.totalCacheWriteTokens,
+      totalUncachedInputTokens: this.state.totalUncachedInputTokens,
+      cacheHitPct,
+      peakInputTokens: this.state.peakInputTokens,
+      totalOutputTokens: effectiveOutputTokens,
       totalReasoningChars: this.state.totalReasoningChars,
       mcpServerCount: this.state.mcpServerCount,
       mcpToolCount: this.state.mcpToolCount,

@@ -36,9 +36,27 @@ import {
 } from './zcode.js';
 import { ZCodeObserver, formatDurationCompact } from './zcode_observer.js';
 
+export function renderWorkerRulesMarkdown({ worktreeLinks = [] } = {}) {
+  const linksText =
+    Array.isArray(worktreeLinks) && worktreeLinks.length > 0
+      ? worktreeLinks.join(', ')
+      : '(none configured)';
+  return [
+    '# AMR Worker Rules (Mandatory)',
+    '',
+    '1. Read `.amr/TASK_SPEC.md` first; edit ONLY files inside `allowed_paths`.',
+    '2. Batch independent file reads (`Read`) in parallel instead of serial 1-by-1 calls to minimize round-trips and latency.',
+    '3. Never run `git commit`; never launch persistent background processes (`runInBackground=true`, dev servers, or watchers).',
+    '4. Never weaken tests: do NOT delete test files, add `skip`/`xfail`/`.only`/`.todo`, or modify test configs unless explicitly required by the spec.',
+    `5. Keep shared linked directories strictly read-only (never install/upgrade packages): ${linksText}.`,
+    '6. Finish by running the spec `test` command and concisely reporting changed files and test results.',
+    '',
+  ].join('\n');
+}
+
 export function buildShortPrompt(feedbackIndex = 0) {
   const base =
-    '阅读 .amr/TASK_SPEC.md 并严格执行；只修改 allowed_paths 内的文件；不要提交；不要启动不会自行退出的后台常驻进程。';
+    '阅读 .amr/WORKER_RULES.md 与 .amr/TASK_SPEC.md 并严格执行；只修改 allowed_paths 内的文件；不要提交；不要启动不会自行退出的后台常驻进程。';
   if (feedbackIndex > 0) {
     return `${base}阅读 .amr/FEEDBACK-${feedbackIndex}.md 并修正。`;
   }
@@ -60,6 +78,15 @@ export async function executeAttempt({
   const taskPaths = getTaskPaths(repoRoot, spec.id);
   const attemptPaths = getAttemptPaths(repoRoot, spec.id, attemptNumber);
   fs.mkdirSync(attemptPaths.dir, { recursive: true });
+
+  // 统一下发极简执行端纪律文件到隔离 worktree/.amr/WORKER_RULES.md（随 .amr/ 自动被 exclude）
+  const wtAmrDir = path.join(runState.worktreePath, '.amr');
+  fs.mkdirSync(wtAmrDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(wtAmrDir, 'WORKER_RULES.md'),
+    renderWorkerRulesMarkdown({ worktreeLinks: runState.worktreeLinks || [] }),
+    'utf8'
+  );
 
   const prompt = buildShortPrompt(feedbackIndex);
   const specOptions = {
@@ -479,8 +506,15 @@ export async function executeAttempt({
         modelCallsCompleted: observerSummary.modelCallsCompleted,
         maxModelCallSec: observerSummary.maxModelCallSec,
         toolCallCount: observerSummary.toolCallCount,
+        avgToolsPerCall: observerSummary.avgToolsPerCall ?? null,
         activeToolName: observerSummary.activeToolName,
         totalTokens: observerSummary.totalTokens,
+        totalInputTokens: observerSummary.totalInputTokens ?? 0,
+        totalCacheReadTokens: observerSummary.totalCacheReadTokens ?? 0,
+        totalUncachedInputTokens: observerSummary.totalUncachedInputTokens ?? 0,
+        cacheHitPct: observerSummary.cacheHitPct ?? null,
+        peakInputTokens: observerSummary.peakInputTokens ?? 0,
+        totalOutputTokens: observerSummary.totalOutputTokens ?? 0,
         totalReasoningChars: observerSummary.totalReasoningChars,
         mcpServerCount: observerSummary.mcpServerCount,
         mcpToolCount: observerSummary.mcpToolCount,
